@@ -57,7 +57,7 @@ pub fn db(path: &Path) -> Result<Connection> {
     c.execute_batch("PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS draft(slot INTEGER PRIMARY KEY,src,dst,created,total,target); CREATE TABLE IF NOT EXISTS job(src,dst,created,ready,target);
  CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,size INTEGER,status INTEGER DEFAULT 0,error TEXT,out TEXT);
- CREATE TABLE IF NOT EXISTS pending_moves(id INTEGER PRIMARY KEY,result,dst,digest);CREATE INDEX IF NOT EXISTS pending ON files(status,id);
+ CREATE TABLE IF NOT EXISTS pending_renames(id INTEGER PRIMARY KEY,dst TEXT,token TEXT); CREATE TABLE IF NOT EXISTS pending_moves(id INTEGER PRIMARY KEY,result,dst,digest);CREATE INDEX IF NOT EXISTS pending ON files(status,id);
  CREATE TABLE IF NOT EXISTS history(src,path,dst,out,hash,stamp,PRIMARY KEY(src,path,dst));")?;
     for table in ["job", "draft"] {
         if !c.query_row(
@@ -229,13 +229,13 @@ fn hash(mut f: impl Read) -> Result<blake3::Hash> {
     Ok(h.finalize())
 }
 
-fn copy_one(
+fn plan_file(
     source: &dyn Source,
     key: &str,
     dst: &Path,
     created: u8,
-) -> Result<(i32, String, String)> {
-    let mut media = source.open(key)?;
+) -> Result<(Media, PathBuf, Option<String>)> {
+    let media = source.open(key)?;
     let fallback: DateTime<Local> = if created == 1 {
         media.created.context("생성일 없음")?
     } else {
@@ -276,7 +276,6 @@ fn copy_one(
                 base.file_stem().unwrap().to_string_lossy()
             ))
         };
-        let label = out.to_string_lossy().into_owned();
         if out.try_exists()? {
             if reparse(&out)? || !out.is_file() || out.metadata()?.len() != media.size {
                 continue;
@@ -286,35 +285,118 @@ fn copy_one(
             }
             let digest = hash(File::open(&out)?)?;
             if Some(digest) == expected {
-                return Ok((2, label, digest.to_string()));
+                return Ok((media, out, Some(digest.to_string())));
             }
             continue;
         }
-        let mut temp = NamedTempFile::new_in(&dir)?;
-        let mut h = blake3::Hasher::new();
-        let mut buf = vec![0; 1024 * 1024];
-        let mut written = 0;
-        loop {
-            check()?;
-            let n = media.reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            temp.write_all(&buf[..n])?;
-            written += n as u64;
-            h.update(&buf[..n]);
-            state().bytes += n as u64;
-        }
-        ensure!(written == media.size, "원본 크기 변경");
-        temp.as_file().set_modified(media.modified)?;
-        temp.as_file().sync_all()?;
-        let digest = h.finalize();
-        ensure!(hash(temp.reopen()?)? == digest, "복사본 검증 실패");
-        check()?;
-        temp.persist_noclobber(out).map_err(|e| e.error)?;
-        return Ok((1, label, digest.to_string()));
+        return Ok((media, out, None));
     }
     unreachable!()
+}
+fn copy_planned(
+    (mut media, out, duplicate): (Media, PathBuf, Option<String>),
+) -> Result<(i32, String, String)> {
+    let label = out.to_string_lossy().into_owned();
+    if let Some(digest) = duplicate {
+        return Ok((2, label, digest));
+    }
+    let mut temp = NamedTempFile::new_in(out.parent().context("저장 경로 없음")?)?;
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0; 1024 * 1024];
+    let mut written = 0;
+    loop {
+        check()?;
+        let n = media.reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        temp.write_all(&buf[..n])?;
+        written += n as u64;
+        h.update(&buf[..n]);
+        state().bytes += n as u64;
+    }
+    ensure!(written == media.size, "원본 크기 변경");
+    temp.as_file().set_modified(media.modified)?;
+    temp.as_file().sync_all()?;
+    let digest = h.finalize();
+    ensure!(hash(temp.reopen()?)? == digest, "복사본 검증 실패");
+    check()?;
+    temp.persist_noclobber(out).map_err(|e| e.error)?;
+    Ok((1, label, digest.to_string()))
+}
+
+// Flags = 0: Windows must neither overwrite an existing entry nor emulate
+// a cross-volume move with a copy. Only ERROR_NOT_SAME_DEVICE permits fallback.
+fn rename_only(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    }
+    let wide = |p: &Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let from = wide(src);
+    let to = wide(dst);
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn native_move(c: &Connection, id: i64, src: &Path, out: &Path) -> Result<bool> {
+    let token = identity(src)?;
+    c.execute(
+        "INSERT OR REPLACE INTO pending_renames VALUES(?,?,?)",
+        params![id, out.to_str().context("타겟 파일명 오류")?, token],
+    )?;
+    check()?;
+    ensure!(identity(src)? == token, "이동 전 원본 변경 감지");
+    match rename_only(src, out) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            c.execute("DELETE FROM pending_renames WHERE id=?", [id])?;
+            if e.raw_os_error() == Some(17) {
+                Ok(false)
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
+// An interrupted rename can be on either side of the Windows call. Never
+// infer success from a missing source alone, or move a replacement file.
+fn recover_rename(c: &Connection, id: i64, src: &Path, b: &Path) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let Some((out, token)) = c
+        .query_row(
+            "SELECT dst,token FROM pending_renames WHERE id=?",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let dest = Path::new(&out);
+    if dest.try_exists()?
+        && !reparse(dest)?
+        && dest.canonicalize()?.starts_with(b)
+        && identity(dest)? == token
+        && !src.try_exists()?
+    {
+        return Ok(Some(out));
+    }
+    ensure!(
+        src.try_exists()? && !reparse(src)? && identity(src)? == token,
+        "중단된 이동의 파일 식별자가 일치하지 않습니다"
+    );
+    c.execute("DELETE FROM pending_renames WHERE id=?", [id])?;
+    Ok(None)
 }
 
 // Keep an open, non-writable destination until the verified source handle is closed.
@@ -464,7 +546,27 @@ fn move_one(
     let result = if let Some(previous) = pending {
         previous
     } else {
-        let result = copy_one(source, key, b, date)?;
+        let src = source.0.join(key);
+        if let Some(out) = recover_rename(c, id, &src, b)? {
+            return Ok((1, out, String::new()));
+        }
+        let (media, out, duplicate) = plan_file(source, key, b, date)?;
+        let result = if duplicate.is_some() {
+            copy_planned((media, out, duplicate))?
+        } else {
+            // The normal read handle denies FILE_SHARE_DELETE. Release it before moving.
+            drop(media);
+            check()?;
+            ensure!(
+                !reparse(&src)? && src.canonicalize()?.starts_with(&source.0),
+                "원본 경로 변경"
+            );
+            if native_move(c, id, &src, &out)? {
+                state().target += 1;
+                return Ok((1, out.to_string_lossy().into_owned(), String::new()));
+            }
+            copy_planned((source.open(key)?, out, None))?
+        };
         // Commit the verified destination before attempting removal. A restart can
         // recover even if Windows closed the handle before the result was recorded.
         let tx = c.transaction()?;
@@ -533,7 +635,7 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
     );
     if mode == "start" {
         let t = c.transaction()?;
-        t.execute_batch("DELETE FROM pending_moves;DELETE FROM draft;DELETE FROM files;DELETE FROM job;CREATE TABLE IF NOT EXISTS roots(ids);DELETE FROM roots;")?;
+        t.execute_batch("DELETE FROM pending_renames;DELETE FROM pending_moves;DELETE FROM draft;DELETE FROM files;DELETE FROM job;CREATE TABLE IF NOT EXISTS roots(ids);DELETE FROM roots;")?;
         t.execute("INSERT INTO roots VALUES(?)", [&ids])?;
         t.execute(
             "INSERT INTO job(src,dst,created,ready,target,kinds,moving) VALUES(?,?,?,0,0,?,?)",
@@ -606,7 +708,7 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
         let (status, out, digest, error) = match if initial.moving {
             move_one(&mut c, id, &source, &key, &b, initial.created, &ids)
         } else {
-            copy_one(&source, &key, &b, initial.created)
+            plan_file(&source, &key, &b, initial.created).and_then(copy_planned)
         } {
             Ok((k, p, h)) => (k, p, h, String::new()),
             Err(e) => {
@@ -632,11 +734,22 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
         if status != 3 {
             t.execute(
                 "INSERT OR REPLACE INTO history VALUES(?,?,?,?,?,datetime('now'))",
-                params![initial.src, key, initial.dst, out, digest],
+                params![
+                    initial.src,
+                    key,
+                    initial.dst,
+                    out,
+                    (!digest.is_empty()).then_some(&digest)
+                ],
             )?;
         }
         if initial.moving && status != 3 {
-            t.execute("DELETE FROM pending_moves WHERE id=?", [id])?;
+            if digest.is_empty() {
+                t.execute("DELETE FROM pending_renames WHERE id=?", [id])?;
+                t.execute("UPDATE job SET target=?", [state().target])?;
+            } else {
+                t.execute("DELETE FROM pending_moves WHERE id=?", [id])?;
+            }
         }
         if status == 1 && !initial.moving {
             t.execute("UPDATE job SET target=target+1", [])?;
@@ -655,7 +768,11 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
         }
         done += 1;
         s.seconds = started.elapsed().as_secs_f64();
-        s.rate = s.bytes as f64 / s.seconds.max(0.001);
+        s.rate = (if initial.moving {
+            done as f64
+        } else {
+            s.bytes as f64
+        }) / s.seconds.max(0.001);
         s.eta = s.seconds * (s.total - s.copied - s.skipped - s.errors) as f64 / done as f64;
     }
     Ok(())
@@ -834,5 +951,104 @@ fn move_roundtrip() -> Result<()> {
     if fs::write(a.join("stream.jpg:extra"), "additional").is_ok() {
         assert!(check_streams(&File::open(&extra)?).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn native_move_and_recovery() -> Result<()> {
+    let _serial = super::TEST_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir()?;
+    let a = tmp.path().join("in");
+    let b = tmp.path().join("out");
+    fs::create_dir(&a)?;
+    fs::create_dir(&b)?;
+    let path = tmp.path().join("db");
+    let src = a.join("영상.mp4");
+    File::create(&src)?.set_len(512 * 1024 * 1024)?;
+    let before = identity(&src)?;
+    let job = View {
+        src: a.display().to_string(),
+        dst: b.display().to_string(),
+        kinds: 3,
+        moving: true,
+        ..Default::default()
+    };
+    *state() = job;
+    let started = Instant::now();
+    run(&path, "start")?;
+    let elapsed = started.elapsed();
+    assert_eq!(state().errors, 0);
+    assert_eq!(state().bytes, 0);
+    let dest = walk(&b).next().unwrap()?;
+    assert_eq!(identity(&dest)?, before);
+    assert!(!src.exists());
+    assert_eq!(dest.metadata()?.len(), 512 * 1024 * 1024);
+    println!(
+        "512 MiB logical file: {:?}, identical volume + file index, zero copy bytes",
+        elapsed
+    );
+    let c = db(&path)?;
+    let out = dest.canonicalize()?.display().to_string();
+    c.execute(
+        "INSERT INTO pending_renames VALUES(1,?,?)",
+        params![out, before],
+    )?;
+    c.execute("UPDATE files SET status=0", [])?;
+    *state() = restore(&c)?;
+    run(&path, "resume")?;
+    assert_eq!(state().target, 1);
+    assert_eq!(state().copied, 1);
+    assert_eq!(state().errors, 0);
+    fs::write(&src, b"other")?;
+    assert!(rename_only(&src, &dest).is_err());
+    assert_eq!(fs::read(&src)?, b"other");
+    assert_eq!(identity(&dest)?, before);
+    let token = identity(&src)?;
+    c.execute(
+        "INSERT INTO pending_renames VALUES(1,?,?)",
+        params![out, token],
+    )?;
+    assert!(recover_rename(&c, 1, &src, &b.canonicalize()?)?.is_none());
+    assert!(src.exists());
+    Ok(())
+}
+
+#[test]
+fn different_volume_move() -> Result<()> {
+    let _serial = super::TEST_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir()?;
+    let other = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+    let a = tmp.path().join("source");
+    let b = other.path().join("destination");
+    fs::create_dir(&a)?;
+    fs::create_dir(&b)?;
+    if identity(&a)?.split(':').next() == identity(&b)?.split(':').next() {
+        println!("Skipped: no second volume");
+        return Ok(());
+    }
+    let src = a.join("sample.jpg");
+    let data = vec![42u8; 1048576];
+    fs::write(&src, &data)?;
+    assert_eq!(
+        rename_only(&src, &b.join("probe"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(17)
+    );
+    assert!(src.exists());
+    *state() = View {
+        src: a.display().to_string(),
+        dst: b.display().to_string(),
+        kinds: 3,
+        moving: true,
+        ..Default::default()
+    };
+    run(&tmp.path().join("db"), "start")?;
+    assert_eq!(state().errors, 0);
+    assert_eq!(state().bytes, 1048576);
+    assert_eq!(state().target, 1);
+    assert!(!src.exists());
+    assert_eq!(fs::read(walk(&b).next().unwrap()?)?, data);
+    println!("Different volumes: Windows error 17, verified fallback, source removed");
     Ok(())
 }

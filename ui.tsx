@@ -131,8 +131,8 @@ function Job({id,s,set,initial,title}:any){
  <div className="bg-slate-100 rounded-full my-4 overflow-hidden"><div className="h-3 rounded-full bg-blue-600 transition-all" style={{width:pct+'%'}}/></div>
  <div className="grid grid-cols-4 my-5">{stats.map(([label,n,color])=><div className="stat" key={label}><small>{label}</small><div style={{color}}>{fmt(n||0)}</div></div>)}</div>
  <div className="flex items-center gap-4 border-t border-slate-100 pt-4">
- <small className="truncate flex-1" title={d.file}>{d.file||(d.moving?'이동 · 검증 후 원본 삭제':'하위 폴더 포함 · 원본 유지')}</small>
- <small>{busy&&s.rate?(s.rate/1048576).toFixed(1):'—'} MB/s　　 남은 시간　{busy&&eta?Math.floor(eta/3600)+'시간 '+Math.floor(eta%3600/60)+'분 '+eta%60+'초':'—'}</small></div>
+ <small className="truncate flex-1" title={d.file}>{d.file||(d.moving?'이동 · 같은 볼륨은 직접 이동':'하위 폴더 포함 · 원본 유지')}</small>
+ <small>{busy&&s.rate?(d.moving?s.rate:s.rate/1048576).toFixed(1):'—'} {d.moving?'파일/초':'MB/s'}　　 남은 시간　{busy&&eta?Math.floor(eta/3600)+'시간 '+Math.floor(eta%3600/60)+'분 '+eta%60+'초':'—'}</small></div>
  </section>
  <div role="status" className="mt-3 text-sm text-red-600 break-all">{notice||d.message}</div>
  <footer className="flex gap-2 mt-5">
@@ -145,7 +145,7 @@ function Job({id,s,set,initial,title}:any){
  {confirmMove&&<div className="overlay" role="alertdialog" aria-modal="true" aria-labelledby="move-heading" onKeyDown={e=>{if(e.key==='Escape')confirm('')}}>
  <section className="p-6 max-w-lg break-all"><h2 id="move-heading" className="text-xl font-bold mb-4">파일을 이동할까요?</h2>
  <p className="mb-2">소스　{d.src}</p><p className="mb-4">타겟　{d.dst}</p>
- <p className="text-red-700 font-semibold">타겟에서 내용이 확인된 파일은 소스에서 영구 삭제됩니다. 동일한 중복 파일도 포함됩니다.</p>
+ <p className="text-red-700 font-semibold">파일을 타겟으로 이동하면 소스에 남지 않습니다. 동일한 중복 파일은 내용 검증 후 원본을 영구 삭제합니다.</p>
  <p className="mt-2">중지해도 이미 이동한 파일은 되돌아오지 않습니다.</p>
  <div className="flex justify-end gap-2 mt-6"><button autoFocus onClick={()=>confirm('')}>취소</button><button className="danger" onClick={()=>act(confirmMove,true)}>확인 후 이동</button></div></section></div>}
  {rows&&<div className="fixed inset-0 bg-slate-900/35 grid place-items-center"><section className="p-6 w-11/12"><header className="flex items-center justify-between mb-4"><b>오류 목록 · {fmt(s.errors)}건</b><button onClick={()=>show(null)}><X/></button></header>
