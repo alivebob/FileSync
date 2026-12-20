@@ -55,29 +55,35 @@ fn read_draft(id: i64) -> Result<Option<View>> {
         return Ok(None);
     }
     let c = db(&file(id))?;
-    Ok(
-        c.query_row("SELECT src,dst,created,total,target FROM draft", [], |r| {
+    Ok(c.query_row(
+        "SELECT src,dst,created,total,target,kinds,moving FROM draft",
+        [],
+        |r| {
             Ok(View {
                 src: r.get(0)?,
                 dst: r.get(1)?,
                 created: r.get(2)?,
                 total: r.get(3)?,
                 target: r.get(4)?,
+                kinds: r.get(5)?,
+                moving: r.get(6)?,
                 ..Default::default()
             })
-        })
-        .optional()?,
+        },
     )
+    .optional()?)
 }
 #[tauri::command]
 pub fn configure(
     id: i64,
     src: String,
     dst: String,
-    created: bool,
+    created: u8,
     total: u64,
     target: u64,
     clear: bool,
+    kinds: u8,
+    moving: bool,
 ) -> Result<(), String> {
     let current = CURRENT.try_lock().map_err(|_| "전환 중")?;
     if id == 0 || id != *current || STATE.lock().unwrap().active {
@@ -88,8 +94,8 @@ pub fn configure(
         c.execute("DELETE FROM draft", [])
     } else {
         c.execute(
-            "INSERT OR REPLACE INTO draft VALUES(1,?,?,?,?,?)",
-            params![src, dst, created, total, target],
+            "INSERT OR REPLACE INTO draft(slot,src,dst,created,total,target,kinds,moving) VALUES(1,?,?,?,?,?,?,?)",
+            params![src, dst, created, total, target, kinds,moving],
         )
     }
     .map_err(msg)?;
@@ -228,6 +234,7 @@ fn project_lifecycle() -> Result<()> {
     let a = src.display().to_string();
     let b = dst.display().to_string();
     *STATE.lock().unwrap() = View {
+        kinds: 63,
         src: a.clone(),
         dst: b.clone(),
         ..Default::default()
@@ -240,12 +247,15 @@ fn project_lifecycle() -> Result<()> {
     let new_dst = root.join("new");
     std::fs::create_dir(&new_dst)?;
     let d = new_dst.display().to_string();
-    configure(second, a.clone(), d.clone(), false, 100, 0, false).unwrap();
+    configure(second, a.clone(), d.clone(), 2, 100, 0, false, 12, true).unwrap();
     change("close", 0, "")?;
     init()?;
     assert_eq!(change("list", 0, "")?.opened, 0);
-    assert_eq!(change("open", second, "")?.draft.unwrap().dst, d);
-    super::action(second, "start".into(), a.clone(), d.clone(), false).unwrap();
+    let draft = change("open", second, "")?.draft.unwrap();
+    assert_eq!(draft.kinds, 12);
+    assert!(draft.moving);
+    assert_eq!(draft.dst, d);
+    super::action(second, "start".into(), a.clone(), d.clone(), 2, 63, false).unwrap();
     let wait = std::time::Instant::now();
     loop {
         let s = super::snapshot();
@@ -255,7 +265,7 @@ fn project_lifecycle() -> Result<()> {
         ensure!(s.active && wait.elapsed().as_secs() < 20, "{:?}", s.message);
         std::thread::sleep(Duration::from_millis(2));
     }
-    super::action(second, "pause".into(), a.clone(), d.clone(), false).unwrap();
+    super::action(second, "pause".into(), a.clone(), d.clone(), 2, 63, false).unwrap();
     change("close", 0, "")?;
     let saved = load(second)?;
     assert!(saved.copied > 0 && saved.copied < 100);
@@ -263,7 +273,7 @@ fn project_lifecycle() -> Result<()> {
     assert_eq!(load(1)?.copied, 100);
     init()?;
     change("open", second, "")?;
-    super::action(second, "resume".into(), a, d, false).unwrap();
+    super::action(second, "resume".into(), a, d, 2, 63, false).unwrap();
     while super::snapshot().active {
         std::thread::sleep(Duration::from_millis(20));
     }

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod capture;
 mod engine;
+mod filter;
 mod projects;
 use engine::*;
 use std::{
@@ -24,13 +26,21 @@ async fn pick() -> Option<String> {
         .map(|p| p.path().display().to_string())
 }
 #[tauri::command]
-async fn inspect(folder: String) -> Result<u64, String> {
-    tauri::async_runtime::spawn_blocking(move || count(Path::new(&folder), false).map_err(msg))
+async fn inspect(folder: String) -> Result<[u64; 6], String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_counts(Path::new(&folder)).map_err(msg))
         .await
         .map_err(msg)?
 }
 #[tauri::command]
-fn action(id: i64, mode: String, src: String, dst: String, created: bool) -> Result<(), String> {
+fn action(
+    id: i64,
+    mode: String,
+    src: String,
+    dst: String,
+    created: u8,
+    kinds: u8,
+    moving: bool,
+) -> Result<(), String> {
     let current = projects::CURRENT
         .try_lock()
         .map_err(|_| "프로젝트 전환 중")?;
@@ -53,10 +63,15 @@ fn action(id: i64, mode: String, src: String, dst: String, created: bool) -> Res
         _ => return Err("현재 상태에서 실행할 수 없습니다".into()),
     }
     if mode == "start" {
+        if !(1..=filter::ALL).contains(&kinds) {
+            return Err("파일 종류를 선택하세요".into());
+        }
         *s = View {
             src,
             dst,
             created,
+            kinds,
+            moving,
             ..Default::default()
         }
     }

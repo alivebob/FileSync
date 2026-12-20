@@ -1,6 +1,6 @@
 import React,{useState,useEffect} from 'react'
 import {createRoot} from 'react-dom/client'
-import {ArrowRightLeft,FolderOpen,FolderInput,CalendarDays,Play,Pause,Square,RotateCw,Download,Plus,Pencil,Trash2,ChevronRight,AlertCircle,CheckCircle2,ArrowDown,HardDrive,X} from 'lucide-react'
+import {ArrowRightLeft,FolderOpen,FolderInput,CalendarDays,Play,Pause,Square,RotateCw,Download,Check,Plus,Pencil,Trash2,ChevronRight,AlertCircle,CheckCircle2,ArrowDown,HardDrive,X} from 'lucide-react'
 import './style.css'
 const call=(cmd:string,data={})=>(window as any).__TAURI__.core.invoke(cmd,data)
 const fmt=(n:number)=>n?.toLocaleString('ko-KR')??'—'
@@ -34,7 +34,7 @@ function Workspace(){
  const label=v.stopping?'중지 중':v.paused?'일시정지':v.phase||'준비'
  return <div className={'project '+(active?'selected':'')} key={item.id}>
  <button className="open" title={item.name} onClick={()=>!active&&change('open',item.id)}>
- <FolderOpen/><div className="min-w-0 flex-1"><div className="truncate">{item.name}</div><small>{label}{v.total?' · '+(100*n/v.total).toFixed(1)+'%':''}{v.errors?' · 오류 '+v.errors:''}</small></div></button>
+ <FolderOpen/><div className="min-w-0 flex-1"><div className="truncate">{item.name}</div><small>{v.moving?'이동 · ':''}{label}{v.total?' · '+(100*n/v.total).toFixed(1)+'%':''}{v.errors?' · 오류 '+v.errors:''}</small></div></button>
  <button className="remove" title={item.name+' 제거'} aria-label={item.name+' 제거'} onClick={()=>modal('remove',item)}><Trash2/></button>
  </div>})}</nav>
  <small className="flex items-center gap-2 mt-auto pt-4"><HardDrive size={16}/> 로컬 백업</small>
@@ -45,31 +45,59 @@ function Workspace(){
  </div>
  {dialog&&<div className="overlay"><form onSubmit={e=>{e.preventDefault();change(dialog.op,dialog.item?.id)}} onKeyDown={e=>{if(e.key==='Escape'){prompt(null);fail('')}}}>
  <h2 className="text-lg font-bold mb-4">{dialog.op==='remove'?'프로젝트 제거':dialog.op==='rename'?'이름 변경':'프로젝트 추가'}</h2>
- {dialog.op==='remove'?<p className="break-all"><b>‘{name}’</b> 프로젝트와 작업 기록을 제거할까요?<br/>원본과 복사한 파일은 유지됩니다.</p>:<label>프로젝트 이름<input autoFocus maxLength={60} value={name} onChange={e=>type(e.target.value)} placeholder="예: 가족 사진 백업"/></label>}
- {s.active&&(dialog.op==='create'||(dialog.op==='remove'&&dialog.item.id===current?.id))&&<p className="mt-3 text-amber-700">현재 복사 작업이 중지됩니다.</p>}
+ {dialog.op==='remove'?<p className="break-all"><b>‘{name}’</b> 프로젝트와 작업 기록을 제거할까요?<br/>파일은 삭제되지 않으며 이미 이동한 파일은 복원되지 않습니다.</p>:<label>프로젝트 이름<input autoFocus maxLength={60} value={name} onChange={e=>type(e.target.value)} placeholder="예: 가족 사진 백업"/></label>}
+ {s.active&&(dialog.op==='create'||(dialog.op==='remove'&&dialog.item.id===current?.id))&&<p className="mt-3 text-amber-700">현재 작업이 중지됩니다.</p>}
  {error&&<p className="text-red-600 mt-3">{error}</p>}
  <div className="flex gap-2 mt-6 justify-end"><button type="button" onClick={()=>{prompt(null);fail('')}}>취소</button><button className={dialog.op==='remove'?'danger':'primary'} disabled={!name.trim()}>{dialog.op==='remove'?'제거':dialog.op==='create'?'추가':'저장'}</button></div>
  </form></div>}
  {loading&&<div className="overlay"><section className="px-6 py-4">{s.active?'작업 중지 및 저장 중…':'프로젝트 불러오는 중…'}</section></div>}
  </div>
 }
+const kindsList=['이미지','영상','문서','음악','압축','기타']
+const examples=['JPG, PNG, HEIC, RAW 등','MP4, MOV, MKV 등','PDF, HWP, HWPX, Office, TXT 등','MP3, FLAC, M4A, WAV 등','ZIP, 7Z, RAR 등','분류되지 않은 파일과 확장자가 없는 파일']
+const selectedCount=(bins:number[],mask:number)=>bins.reduce((sum,n,i)=>sum+((mask&(1<<i))?n:0),0)
 function Job({id,s,set,initial,title}:any){
  const [draft,edit]=useState<any>(initial),[notice,warn]=useState(''),[rows,show]=useState<any>(null),[page,go]=useState(0)
  const latest=React.useRef<any>(initial)
+ const [confirmMove,confirm]=useState('')
  function save(v:any){
  latest.current=v;edit(v)
- return call('configure',{id,clear:!v,src:v?.src||'',dst:v?.dst||'',created:!!v?.created,total:v?.total||0,target:v?.target||0}).catch((e:any)=>warn(String(e)))
+ return call('configure',{id,moving:!!v?.moving,kinds:v?.kinds??3,clear:!v,src:v?.src||'',dst:v?.dst||'',created:v?.created??2,total:v?.total||0,target:v?.target||0}).catch((e:any)=>warn(String(e)))
  }
  const d=draft??s, busy=s.active, config=!!draft||!s.phase, done=(d.copied||0)+(d.skipped||0)+(d.errors||0),pct=d.total?100*done/d.total:d.phase==='완료'?100:0
+ const kinds=d.kinds??3
+ const [bins,cache]=useState<number[]|null>(null)
+ useEffect(()=>{
+ if(!config||!d.src)return
+ let stale=false
+ cache(null)
+ call('inspect',{folder:d.src}).then((b:number[])=>{
+ if(stale||!latest.current)return
+ cache(b)
+ save({...latest.current,total:selectedCount(b,latest.current.kinds??3)})
+ }).catch((e:any)=>{if(!stale&&latest.current){warn(String(e));save({...latest.current,src:'',total:0})}})
+ return()=>{stale=true}
+ },[config,d.src])
+ function toggle(mask:number){
+ if(!mask){warn('파일 종류를 한 가지 이상 선택하세요.');return}
+ warn('')
+ save({...d,kinds:mask,total:d.src?(bins?selectedCount(bins,mask):null):0})
+ }
  const choose=async(k:string)=>{
  const p=await call('pick');if(!p)return
- const key=k==='src'?'total':'target'
- warn('');await save({...latest.current??d,[k]:p,[key]:null})
- try{const n=await call('inspect',{folder:p});if(latest.current?.[k]===p)save({...latest.current,[key]:n})}
- catch(e){warn(String(e));if(latest.current?.[k]===p)save({...latest.current,[k]:'',[key]:0})}
+ warn('')
+ if(k==='src'){
+ if(d.src===p&&bins){save({...latest.current??d,total:selectedCount(bins,kinds)});return}
+ cache(null);save({...latest.current??d,src:p,total:null});return
  }
- async function act(mode:string){
- try{warn('');await call('action',{id,mode,src:d.src||'',dst:d.dst||'',created:!!d.created});set(await call('snapshot'));latest.current=null;edit(null);show(null)}
+ await save({...latest.current??d,dst:p,target:null})
+ try{const b=await call('inspect',{folder:p});if(latest.current?.dst===p)save({...latest.current,target:selectedCount(b,63)})}
+ catch(e){warn(String(e));if(latest.current?.dst===p)save({...latest.current,dst:'',target:0})}
+ }
+ async function act(mode:string,approved=false){
+ if(d.moving&&!approved&&['start','resume','retry'].includes(mode)){confirm(mode);return}
+ confirm('')
+ try{warn('');await call('action',{id,moving:!!d.moving,kinds,mode,src:d.src||'',dst:d.dst||'',created:d.created??2});set(await call('snapshot'));latest.current=null;edit(null);show(null)}
  catch(e){warn(String(e))}
  }
  async function list(p:number){try{show(await call('errors',{export:false,offset:p*100}));go(p)}catch(e){warn(String(e))}}
@@ -81,11 +109,21 @@ function Job({id,s,set,initial,title}:any){
  <section>
  {['src','dst'].map((k,i)=> <div key={k} className="row">
  <span className="folder">{i?<FolderInput/>:<FolderOpen/>}</span>
- <div className="min-w-0 flex-1"><small>{i?'타겟 폴더':'소스 폴더'}</small><div className={'truncate font-semibold '+(!d[k]?'text-slate-400':'')} title={d[k]}>{d[k]||(i?'저장할 폴더를 선택하세요':'복사할 폴더를 선택하세요')}</div></div>
+ <div className="min-w-0 flex-1"><small>{i?'타겟 폴더':'소스 폴더 · 백업 대상'}</small><div className={'truncate font-semibold '+(!d[k]?'text-slate-400':'')} title={d[k]}>{d[k]||(i?'저장할 폴더를 선택하세요':'복사할 폴더를 선택하세요')}</div></div>
  <strong>{d[k]?(d[i?'target':'total']==null?'탐색 중':fmt(d[i?'target':'total'])+'개'):'—'}</strong>
  <button disabled={!config} onClick={()=>choose(k)}>폴더 선택</button></div>)}
+ <div className="filters" role="group" aria-label="백업 파일 종류">
+ <span>파일 종류</span>
+ {kindsList.map((label,i)=>{
+ const bit=1<<i,on=!!(kinds&bit)
+ return <button key={label} type="button" disabled={!config} aria-pressed={on} title={examples[i]+(bins&&config?' · '+fmt(bins[i])+'개':'')} onClick={()=>toggle(kinds^bit)}>{on&&<Check size={14}/>}{label}</button>
+ })}
+ {config?<button className="all" onClick={()=>toggle(kinds===63?3:63)}>{kinds===63?'기본값':'전체 선택'}</button>:null}
+ </div>
+ {config&&d.src&&bins&&d.total===0&&<p className="px-5 pb-2 text-amber-700">선택한 종류에 해당하는 파일이 없습니다.</p>}
  <div className="flex items-center gap-3 bg-slate-50 px-5 py-3"><CalendarDays size={17}/> 분류 기준
- <select disabled={!config} value={d.created?'1':'0'} onChange={e=>save({...d,created:e.target.value==='1'})}><option value="0">수정일</option><option value="1">생성일</option></select>
+ <select disabled={!config} value={d.created??2} onChange={e=>save({...d,created:Number(e.target.value)})}><option value="2">촬영일 우선</option><option value="0">수정일</option><option value="1">생성일</option></select>
+ <label className="flex items-center gap-2">작업 방식<select className={d.moving?'moving':''} disabled={!config} value={d.moving?'move':'copy'} onChange={e=>save({...d,moving:e.target.value==='move'})}><option value="copy">복사</option><option value="move">이동</option></select></label>
  <small className="ml-auto">저장 형식　 <b>YYYY　/　MM　/　파일명</b></small></div>
  </section>
  <section className="mt-4 p-5">
@@ -93,17 +131,23 @@ function Job({id,s,set,initial,title}:any){
  <div className="bg-slate-100 rounded-full my-4 overflow-hidden"><div className="h-3 rounded-full bg-blue-600 transition-all" style={{width:pct+'%'}}/></div>
  <div className="grid grid-cols-4 my-5">{stats.map(([label,n,color])=><div className="stat" key={label}><small>{label}</small><div style={{color}}>{fmt(n||0)}</div></div>)}</div>
  <div className="flex items-center gap-4 border-t border-slate-100 pt-4">
- <small className="truncate flex-1" title={d.file}>{d.file||'하위 폴더 포함 · 원본 유지'}</small>
+ <small className="truncate flex-1" title={d.file}>{d.file||(d.moving?'이동 · 검증 후 원본 삭제':'하위 폴더 포함 · 원본 유지')}</small>
  <small>{busy&&s.rate?(s.rate/1048576).toFixed(1):'—'} MB/s　　 남은 시간　{busy&&eta?Math.floor(eta/3600)+'시간 '+Math.floor(eta%3600/60)+'분 '+eta%60+'초':'—'}</small></div>
  </section>
  <div role="status" className="mt-3 text-sm text-red-600 break-all">{notice||d.message}</div>
  <footer className="flex gap-2 mt-5">
  <button disabled={!d.errors} onClick={()=>list(0)}><AlertCircle/>오류 목록 ({fmt(d.errors||0)})</button><div className="flex-1"/>
- {busy?<><button disabled={s.stopping} onClick={()=>act('stop')}><Square/>중지</button><button className="primary" disabled={s.stopping} onClick={()=>act('pause')}>{s.paused?<Play/>:<Pause/>}{s.paused?'재개':'일시정지'}</button></>:config?<>{s.phase&&<button onClick={()=>{save(null);warn('')}}>돌아가기</button>}<button className="primary" disabled={!d.src||!d.dst||d.total==null||d.target==null} onClick={()=>act('start')}><Play/>복사 시작</button></>:<>
- <button onClick={()=>{warn('');save({src:s.src,dst:s.dst,created:s.created,total:s.total,target:s.target})}}>새 작업</button>
+ {busy?<><button disabled={s.stopping} onClick={()=>act('stop')}><Square/>중지</button><button className="primary" disabled={s.stopping} onClick={()=>act('pause')}>{s.paused?<Play/>:<Pause/>}{s.paused?'재개':'일시정지'}</button></>:config?<>{s.phase&&<button onClick={()=>{save(null);warn('')}}>돌아가기</button>}<button className="primary" disabled={!d.src||!d.dst||!bins||!d.total||d.target==null} onClick={()=>act('start')}><Play/>{d.moving?'이동':'복사'} 시작</button></>:<>
+ <button onClick={()=>{warn('');save({kinds,moving:!!s.moving,src:s.src,dst:s.dst,created:2,total:s.total,target:s.target})}}>새 작업</button>
  {s.phase==='중지됨'?<button className="primary" onClick={()=>act('resume')}><Play/>이어서 진행</button>:s.errors>0?<button className="primary" onClick={()=>act('retry')}><RotateCw/>오류 재시도</button>:null}</>}
  </footer>
- {draft&&s.phase==='중지됨'&&<p className="text-right mt-3">복사 시작 시 이전 작업의 재개 기록이 교체됩니다.</p>}
+ {draft&&s.phase==='중지됨'&&<p className="text-right mt-3">작업 시작 시 이전 작업의 재개 기록이 교체됩니다.</p>}
+ {confirmMove&&<div className="overlay" role="alertdialog" aria-modal="true" aria-labelledby="move-heading" onKeyDown={e=>{if(e.key==='Escape')confirm('')}}>
+ <section className="p-6 max-w-lg break-all"><h2 id="move-heading" className="text-xl font-bold mb-4">파일을 이동할까요?</h2>
+ <p className="mb-2">소스　{d.src}</p><p className="mb-4">타겟　{d.dst}</p>
+ <p className="text-red-700 font-semibold">타겟에서 내용이 확인된 파일은 소스에서 영구 삭제됩니다. 동일한 중복 파일도 포함됩니다.</p>
+ <p className="mt-2">중지해도 이미 이동한 파일은 되돌아오지 않습니다.</p>
+ <div className="flex justify-end gap-2 mt-6"><button autoFocus onClick={()=>confirm('')}>취소</button><button className="danger" onClick={()=>act(confirmMove,true)}>확인 후 이동</button></div></section></div>}
  {rows&&<div className="fixed inset-0 bg-slate-900/35 grid place-items-center"><section className="p-6 w-11/12"><header className="flex items-center justify-between mb-4"><b>오류 목록 · {fmt(s.errors)}건</b><button onClick={()=>show(null)}><X/></button></header>
  <div className="h-[50vh] overflow-auto">{rows.map(([p,e]:string[])=><div key={p} className="break-all border-b border-slate-100 py-3">{p}<p className="text-red-600">{e}</p></div>)}</div>
  <footer className="flex gap-2 mt-4"><button onClick={()=>call('errors',{export:true,offset:0}).catch((e:any)=>alert(String(e)))}><Download/>CSV 내보내기</button><button disabled={!page} onClick={()=>list(page-1)}>이전</button><button disabled={s.errors<=100*(page+1)} onClick={()=>list(page+1)}>다음</button><button className="primary ml-auto" disabled={busy||s.phase!=='완료'} onClick={()=>act('retry')}>오류 재시도</button></footer></section></div>}

@@ -1,0 +1,29 @@
+use std::path::Path;
+
+pub const ALL: u8 = 63;
+pub const MEDIA: u8 = 3;
+
+// Bit order matches the six choices in the project editor.
+pub fn kind(path: &Path) -> u8 {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "gif" | "bmp" | "webp" | "heic"
+        | "heif" | "avif" | "tif" | "tiff" | "svg" | "ico" | "psd" | "raw" | "arw" | "cr2"
+        | "cr3" | "dng" | "nef" | "nrw" | "orf" | "raf" | "rw2" | "pef" | "srw" | "jxl" => 1,
+        "mp4" | "mov" | "m4v" | "avi" | "mkv" | "wmv" | "webm" | "flv" | "mpg" | "mpeg"
+        | "m2ts" | "mts" | "3gp" | "3g2" | "vob" | "ts" | "mxf" | "asf" | "ogv" | "h264"
+        | "hevc" => 2,
+        "pdf" | "hwp" | "hwpx" | "hwt" | "doc" | "docx" | "docm" | "xls" | "xlsx" | "xlsm"
+        | "ppt" | "pptx" | "pptm" | "csv" | "tsv" | "txt" | "md" | "rtf" | "odt" | "ods"
+        | "odp" | "epub" | "pages" | "numbers" | "key" | "html" | "htm" => 4,
+        "mp3" | "m4a" | "aac" | "flac" | "ogg" | "oga" | "opus" | "wav" | "wma" | "alac"
+        | "aiff" | "aif" | "ape" | "amr" | "mid" | "midi" | "dsf" | "dff" | "m4b" | "caf" => 8,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "alz" | "egg"
+        | "cab" | "lz4" => 16,
+        _ => 32,
+    }
+}

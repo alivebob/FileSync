@@ -39,3 +39,14 @@ form{width:410px;background:white;border-radius:18px;padding:26px;box-shadow:0 1
 form input{display:block;border:1px solid #cad5e2;border-radius:9px;padding:12px;width:100%;margin-top:7px;outline-color:#2462eb}
 .content{min-width:0}
 @media(max-width:1030px){.shell{grid-template-columns:215px minmax(0,1fr)}main.mx-auto{padding-inline:18px}}
+
+.filters{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:13px 20px;border-bottom:1px solid #edf1f7}
+.filters span{margin-right:7px}
+.filters button{font-size:13px;border-radius:8px;padding:6px 11px;gap:4px;color:#52657b}
+.filters button[aria-pressed=true]{border-color:#9abaff;color:#174fc3;background:#ebf2ff}
+.filters button:disabled{opacity:.85}
+.filters .all{margin-left:auto;border-color:transparent;color:#215fe5}
+@media(max-width:1020px){.filters button{padding-inline:7px}}
+
+select.moving{border-color:#e9a257;color:#993a0a;background:#fff6ea;opacity:1}
+@media(max-width:1030px){select{padding-inline:5px}}

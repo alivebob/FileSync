@@ -17,7 +17,9 @@ use walkdir::WalkDir;
 pub struct View {
     pub src: String,
     pub dst: String,
-    pub created: bool,
+    pub created: u8,
+    pub kinds: u8,
+    pub moving: bool,
     pub phase: String,
     pub message: String,
     pub total: u64,
@@ -55,14 +57,38 @@ pub fn db(path: &Path) -> Result<Connection> {
     c.execute_batch("PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS draft(slot INTEGER PRIMARY KEY,src,dst,created,total,target); CREATE TABLE IF NOT EXISTS job(src,dst,created,ready,target);
  CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,size INTEGER,status INTEGER DEFAULT 0,error TEXT,out TEXT);
- CREATE INDEX IF NOT EXISTS pending ON files(status,id);
+ CREATE TABLE IF NOT EXISTS pending_moves(id INTEGER PRIMARY KEY,result,dst,digest);CREATE INDEX IF NOT EXISTS pending ON files(status,id);
  CREATE TABLE IF NOT EXISTS history(src,path,dst,out,hash,stamp,PRIMARY KEY(src,path,dst));")?;
+    for table in ["job", "draft"] {
+        if !c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='moving')",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )? {
+            c.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN moving INTEGER NOT NULL DEFAULT 0"
+            ))?;
+        }
+        if !c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='kinds')",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )? {
+            c.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN kinds INTEGER NOT NULL DEFAULT 63"
+            ))?;
+        }
+    }
     Ok(c)
 }
 pub fn restore(c: &Connection) -> Result<View> {
-    let mut s = View::default();
-    if let Some((a, b, date, ready, n)) = c
-        .prepare("SELECT * FROM job")?
+    let mut s = View {
+        created: 2,
+        kinds: super::filter::MEDIA,
+        ..Default::default()
+    };
+    if let Some((a, b, date, ready, n, kinds, moving)) = c
+        .prepare("SELECT src,dst,created,ready,target,kinds,moving FROM job")?
         .query_map([], |r| {
             Ok((
                 r.get(0)?,
@@ -70,6 +96,8 @@ pub fn restore(c: &Connection) -> Result<View> {
                 r.get(2)?,
                 r.get::<_, bool>(3)?,
                 r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
             ))
         })?
         .next()
@@ -78,6 +106,8 @@ pub fn restore(c: &Connection) -> Result<View> {
         s.src = a;
         s.dst = b;
         s.created = date;
+        s.kinds = kinds;
+        s.moving = moving;
         s.target = n;
         for pair in c
             .prepare("SELECT status,count(*) FROM files GROUP BY status")?
@@ -127,7 +157,16 @@ pub fn count(root: &Path, controlled: bool) -> Result<u64> {
     }
     Ok(n)
 }
+pub fn inspect_counts(root: &Path) -> Result<[u64; 6]> {
+    ensure!(root.is_dir() && !reparse(root)?, "일반 폴더를 선택하세요");
+    let mut bins = [0; 6];
+    for item in walk(root) {
+        bins[super::filter::kind(&item?).trailing_zeros() as usize] += 1;
+    }
+    Ok(bins)
+}
 trait Source {
+    fn captured(&self, key: &str) -> Option<chrono::NaiveDate>;
     fn scan(&self, visit: &mut dyn FnMut(String, u64) -> Result<()>) -> Result<()>;
     fn open(&self, key: &str) -> Result<Media>;
 }
@@ -137,12 +176,18 @@ struct Media {
     modified: SystemTime,
     created: Option<SystemTime>,
 }
-struct LocalSource(PathBuf);
+struct LocalSource(PathBuf, u8);
 impl Source for LocalSource {
+    fn captured(&self, key: &str) -> Option<chrono::NaiveDate> {
+        super::capture::captured(&self.0.join(key))
+    }
     fn scan(&self, visit: &mut dyn FnMut(String, u64) -> Result<()>) -> Result<()> {
         for p in walk(&self.0) {
             check()?;
             let p = p?;
+            if super::filter::kind(&p) & self.1 == 0 {
+                continue;
+            }
             visit(
                 p.strip_prefix(&self.0)?
                     .to_str()
@@ -188,15 +233,21 @@ fn copy_one(
     source: &dyn Source,
     key: &str,
     dst: &Path,
-    created: bool,
+    created: u8,
 ) -> Result<(i32, String, String)> {
     let mut media = source.open(key)?;
-    let date: DateTime<Local> = if created {
+    let fallback: DateTime<Local> = if created == 1 {
         media.created.context("생성일 없음")?
     } else {
         media.modified
     }
     .into();
+    let date = if created == 2 {
+        source.captured(key)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| fallback.date_naive());
     let mut dir = dst.to_owned();
     for part in ["%Y", "%m"] {
         dir.push(date.format(part).to_string());
@@ -265,6 +316,175 @@ fn copy_one(
     }
     unreachable!()
 }
+
+// Keep an open, non-writable destination until the verified source handle is closed.
+// Never unlink a path after releasing its handle: another file could replace it.
+// FileStreamInfo lists named data that the ordinary byte copy cannot retain.
+fn check_streams(f: &File) -> Result<()> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            h: *mut c_void,
+            kind: i32,
+            data: *mut c_void,
+            size: u32,
+        ) -> i32;
+        fn GetVolumeInformationByHandleW(
+            h: *mut c_void,
+            name: *mut u16,
+            n: u32,
+            serial: *mut u32,
+            max: *mut u32,
+            flags: *mut u32,
+            fs: *mut u16,
+            m: u32,
+        ) -> i32;
+    }
+    let h = f.as_raw_handle();
+    let mut info = [0u64; 128];
+    if unsafe { GetFileInformationByHandleEx(h, 7, info.as_mut_ptr().cast(), 1024) } != 0 {
+        ensure!(
+            info[0] as u32 == 0,
+            "추가 데이터 스트림이 있어 원본을 유지했습니다"
+        );
+    } else {
+        use std::ptr::null_mut;
+        let mut flags = 0;
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                h,
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            )
+        };
+        ensure!(
+            ok != 0 && flags & 0x40000 == 0,
+            "추가 데이터 스트림 확인 실패 · 원본 유지"
+        );
+    }
+    Ok(())
+}
+fn finish_move(a: &Path, b: &Path, key: &str, label: &str, digest: &str, ids: &str) -> Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    let rel = Path::new(key);
+    ensure!(
+        rel.components()
+            .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "잘못된 원본 경로"
+    );
+    let src = a.join(rel);
+    let dst = Path::new(label);
+    ensure!(
+        !reparse(dst)? && dst.canonicalize()?.starts_with(b),
+        "타겟 경로 변경"
+    );
+    let verified = File::options().read(true).share_mode(1).open(dst)?;
+    ensure!(
+        hash(&verified)?.to_string() == digest,
+        "타겟 검증 실패 · 원본 유지"
+    );
+    if !src.try_exists()? {
+        ensure!(
+            format!("{}-{}", identity(a)?, identity(b)?) == ids,
+            "드라이브가 변경되었습니다"
+        );
+        return Ok(());
+    }
+    ensure!(
+        !reparse(&src)? && src.canonicalize()?.starts_with(a),
+        "원본 경로 변경"
+    );
+    const GENERIC_READ: u32 = 0x80000000;
+    const DELETE: u32 = 0x10000;
+    let original = File::options()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(1)
+        .custom_flags(0x00200000)
+        .open(&src)
+        .context("원본 삭제 권한 또는 사용 상태 확인")?;
+    ensure!(
+        original.metadata()?.file_attributes() & 0x400 == 0
+            && hash(&original)?.to_string() == digest,
+        "원본 변경 감지 · 삭제하지 않았습니다"
+    );
+    check()?;
+    ensure!(
+        format!("{}-{}", identity(a)?, identity(b)?) == ids,
+        "드라이브가 변경되었습니다"
+    );
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            class: i32,
+            info: *const u8,
+            len: u32,
+        ) -> i32;
+    }
+    // FILE_DISPOSITION_INFO contains a single BOOLEAN. FileDispositionInfo = 4.
+    check_streams(&original)?;
+    check()?;
+    let delete: u8 = 1;
+    if unsafe { SetFileInformationByHandle(original.as_raw_handle(), 4, &delete, 1) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("원본 삭제 실패");
+    }
+    drop(original);
+    drop(verified);
+    Ok(())
+}
+
+fn move_one(
+    c: &mut Connection,
+    id: i64,
+    source: &LocalSource,
+    key: &str,
+    b: &Path,
+    date: u8,
+    ids: &str,
+) -> Result<(i32, String, String)> {
+    use rusqlite::OptionalExtension;
+    let pending = c
+        .query_row(
+            "SELECT result,dst,digest FROM pending_moves WHERE id=?",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, i32>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let result = if let Some(previous) = pending {
+        previous
+    } else {
+        let result = copy_one(source, key, b, date)?;
+        // Commit the verified destination before attempting removal. A restart can
+        // recover even if Windows closed the handle before the result was recorded.
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO pending_moves VALUES(?,?,?,?)",
+            params![id, result.0, result.1, result.2],
+        )?;
+        if result.0 == 1 {
+            tx.execute("UPDATE job SET target=target+1", [])?;
+        }
+        tx.commit()?;
+        if result.0 == 1 {
+            state().target += 1;
+        }
+        result
+    };
+    finish_move(&source.0, b, key, &result.1, &result.2, ids)?;
+    Ok(result)
+}
+
 fn roots(a: &str, b: &str, dbpath: &Path) -> Result<(PathBuf, PathBuf)> {
     let a = Path::new(a);
     let b = Path::new(b);
@@ -306,14 +526,24 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
     let initial = state().clone();
     let (a, b) = roots(&initial.src, &initial.dst, path)?;
     let ids = format!("{}-{}", identity(&a)?, identity(&b)?);
-    let source = LocalSource(a.clone());
+    let source = LocalSource(a.clone(), initial.kinds);
+    ensure!(
+        (1..=super::filter::ALL).contains(&initial.kinds),
+        "파일 종류를 선택하세요"
+    );
     if mode == "start" {
         let t = c.transaction()?;
-        t.execute_batch("DELETE FROM draft;DELETE FROM files;DELETE FROM job;CREATE TABLE IF NOT EXISTS roots(ids);DELETE FROM roots;")?;
+        t.execute_batch("DELETE FROM pending_moves;DELETE FROM draft;DELETE FROM files;DELETE FROM job;CREATE TABLE IF NOT EXISTS roots(ids);DELETE FROM roots;")?;
         t.execute("INSERT INTO roots VALUES(?)", [&ids])?;
         t.execute(
-            "INSERT INTO job VALUES(?,?,?,0,0)",
-            params![initial.src, initial.dst, initial.created],
+            "INSERT INTO job(src,dst,created,ready,target,kinds,moving) VALUES(?,?,?,0,0,?,?)",
+            params![
+                initial.src,
+                initial.dst,
+                initial.created,
+                initial.kinds,
+                initial.moving
+            ],
         )?;
         t.commit()?;
     } else {
@@ -348,7 +578,12 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
         s.skipped = counts.skipped;
         s.errors = counts.errors;
         s.target = n;
-        s.phase = "복사 중".into();
+        s.phase = if initial.moving {
+            "이동 중"
+        } else {
+            "복사 중"
+        }
+        .into();
     }
     let started = Instant::now();
     let mut done = 0;
@@ -368,7 +603,11 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
             format!("{}-{}", identity(&a)?, identity(&b)?) == ids,
             "드라이브가 변경되었습니다"
         );
-        let (status, out, digest, error) = match copy_one(&source, &key, &b, initial.created) {
+        let (status, out, digest, error) = match if initial.moving {
+            move_one(&mut c, id, &source, &key, &b, initial.created, &ids)
+        } else {
+            copy_one(&source, &key, &b, initial.created)
+        } {
             Ok((k, p, h)) => (k, p, h, String::new()),
             Err(e) => {
                 check()?;
@@ -396,7 +635,10 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
                 params![initial.src, key, initial.dst, out, digest],
             )?;
         }
-        if status == 1 {
+        if initial.moving && status != 3 {
+            t.execute("DELETE FROM pending_moves WHERE id=?", [id])?;
+        }
+        if status == 1 && !initial.moving {
             t.execute("UPDATE job SET target=target+1", [])?;
         }
         t.commit()?;
@@ -404,7 +646,9 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
         match status {
             1 => {
                 s.copied += 1;
-                s.target += 1
+                if !initial.moving {
+                    s.target += 1
+                }
             }
             2 => s.skipped += 1,
             _ => s.errors += 1,
@@ -431,6 +675,7 @@ fn roundtrip() -> Result<()> {
     fs::write(a.join("nested/사진.jpg"), "two")?;
     fs::write(a.join("empty"), "")?;
     let init = View {
+        kinds: 63,
         src: a.display().to_string(),
         dst: b.display().to_string(),
         ..Default::default()
@@ -465,5 +710,129 @@ fn roundtrip() -> Result<()> {
     run(&dbfile, "resume")?;
     assert_eq!(state().skipped, 3);
     assert_eq!(restore(&db(&dbfile)?)?.target, 3);
+    Ok(())
+}
+
+#[test]
+fn filtered_resume() -> Result<()> {
+    let _serial = super::TEST_LOCK.lock().unwrap();
+    let root = tempfile::tempdir()?;
+    let src = root.path().join("in");
+    let dst = root.path().join("out");
+    let path = root.path().join("db");
+    fs::create_dir_all(src.join("nested"))?;
+    fs::create_dir(&dst)?;
+    for name in [
+        "nested/사진.HEIC",
+        "a.JPG",
+        "v.Mp4",
+        "문서.hwpx",
+        "song.Flac",
+        "archive.zip",
+        "README",
+        "abc.xyz",
+    ] {
+        fs::write(src.join(name), name)?;
+    }
+    let legacy = Connection::open(&path)?;
+    legacy.execute_batch("CREATE TABLE job(src,dst,created,ready,target);INSERT INTO job VALUES('a','b',0,1,0);CREATE TABLE draft(slot INTEGER PRIMARY KEY,src,dst,created,total,target);")?;
+    drop(legacy);
+    assert_eq!(restore(&db(&path)?)?.kinds, 63);
+    assert_eq!(inspect_counts(&src)?, [2, 1, 1, 1, 1, 2]);
+    let init = View {
+        src: src.display().to_string(),
+        dst: dst.display().to_string(),
+        kinds: 3,
+        ..Default::default()
+    };
+    *state() = View {
+        stopping: true,
+        ..init.clone()
+    };
+    assert!(run(&path, "start").is_err());
+    *state() = restore(&db(&path)?)?;
+    assert_eq!(state().kinds, 3);
+    run(&path, "resume")?;
+    assert_eq!(state().copied, 3);
+    assert_eq!(count(&dst, false)?, 3);
+    for f in walk(&dst) {
+        assert_ne!(super::filter::kind(&f?) & 3, 0);
+    }
+    *state() = View {
+        kinds: 12,
+        ..init.clone()
+    };
+    run(&path, "start")?;
+    assert_eq!(state().total, 2);
+    assert_eq!(state().copied, 2);
+    *state() = View { kinds: 63, ..init };
+    run(&path, "start")?;
+    assert_eq!(state().skipped, 5);
+    assert_eq!(count(&dst, false)?, 8);
+    Ok(())
+}
+
+#[test]
+fn move_roundtrip() -> Result<()> {
+    let _serial = super::TEST_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir()?;
+    let p = tmp.path();
+    let a = p.join("source");
+    let b = p.join("dest");
+    let path = p.join("db");
+    fs::create_dir_all(a.join("nested"))?;
+    fs::create_dir(&b)?;
+    fs::write(a.join("keep.txt"), "keep")?;
+    fs::write(a.join("a.jpg"), "one")?;
+    fs::write(a.join("nested/a.jpg"), "two")?;
+    fs::write(a.join("z.jpg"), "match")?;
+    let job = View {
+        src: a.display().to_string(),
+        dst: b.display().to_string(),
+        kinds: 3,
+        moving: true,
+        ..Default::default()
+    };
+    *state() = job.clone();
+    run(&path, "start")?;
+    assert_eq!(state().copied, 3);
+    assert_eq!(count(&a, false)?, 1);
+    assert_eq!(count(&b, false)?, 3);
+    assert_eq!(fs::read(a.join("keep.txt"))?, b"keep");
+    fs::write(a.join("z.jpg"), "match")?;
+    *state() = View {
+        stopping: true,
+        ..job.clone()
+    };
+    assert!(run(&path, "start").is_err());
+    let mut c = db(&path)?;
+    *state() = restore(&c)?;
+    assert!(state().moving);
+    run(&path, "resume")?;
+    assert_eq!(state().skipped, 1);
+    assert!(!a.join("z.jpg").exists());
+    assert_eq!(count(&b, false)?, 3);
+    // Simulate a crash between deletion and the final SQLite update.
+    let aa = a.canonicalize()?;
+    let bb = b.canonicalize()?;
+    let ids = format!("{}-{}", identity(&aa)?, identity(&bb)?);
+    fs::write(a.join("z.jpg"), "match")?;
+    let source = LocalSource(aa.clone(), 3);
+    let result = move_one(&mut c, 1, &source, "z.jpg", &bb, 0, &ids)?;
+    c.execute("UPDATE files SET status=0", [])?;
+    *state() = restore(&c)?;
+    run(&path, "resume")?;
+    assert_eq!(state().errors, 0);
+    fs::write(a.join("z.jpg"), "new contents")?;
+    assert!(finish_move(&aa, &bb, "z.jpg", &result.1, &result.2, &ids).is_err());
+    assert_eq!(fs::read(a.join("z.jpg"))?, b"new contents");
+    fs::write(&result.1, "changed")?;
+    assert!(finish_move(&aa, &bb, "z.jpg", &result.1, &result.2, &ids).is_err());
+    assert!(a.join("z.jpg").exists());
+    let extra = a.join("stream.jpg");
+    fs::write(&extra, "data")?;
+    if fs::write(a.join("stream.jpg:extra"), "additional").is_ok() {
+        assert!(check_streams(&File::open(&extra)?).is_err());
+    }
     Ok(())
 }
