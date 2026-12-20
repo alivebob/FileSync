@@ -1,0 +1,28 @@
+{
+  "productName": "FileSync",
+  "version": "1.0.0",
+  "identifier": "local.filesync.desktop",
+  "build": {
+    "frontendDist": "dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "FileSync",
+        "width": 1110,
+        "height": 745,
+        "minWidth": 950,
+        "minHeight": 700
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "icon": [
+      "icons/icon.ico"
+    ]
+  }
+}

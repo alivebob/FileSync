@@ -1,0 +1,171 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod engine;
+mod projects;
+use engine::*;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+use tauri::Manager;
+static DB: OnceLock<PathBuf> = OnceLock::new();
+fn msg(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+#[tauri::command]
+fn snapshot() -> View {
+    STATE.lock().unwrap().clone()
+}
+#[tauri::command]
+async fn pick() -> Option<String> {
+    rfd::AsyncFileDialog::new()
+        .pick_folder()
+        .await
+        .map(|p| p.path().display().to_string())
+}
+#[tauri::command]
+async fn inspect(folder: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || count(Path::new(&folder), false).map_err(msg))
+        .await
+        .map_err(msg)?
+}
+#[tauri::command]
+fn action(id: i64, mode: String, src: String, dst: String, created: bool) -> Result<(), String> {
+    let current = projects::CURRENT
+        .try_lock()
+        .map_err(|_| "프로젝트 전환 중")?;
+    if id <= 0 || *current != id {
+        return Err("프로젝트가 닫혔습니다".into());
+    }
+    let path = projects::file(id);
+    let mut s = STATE.lock().unwrap();
+    match mode.as_str() {
+        "pause" if s.active => {
+            s.paused = !s.paused;
+            return Ok(());
+        }
+        "stop" if s.active => {
+            s.stopping = true;
+            s.paused = false;
+            return Ok(());
+        }
+        "start" | "resume" | "retry" if !s.active => {}
+        _ => return Err("현재 상태에서 실행할 수 없습니다".into()),
+    }
+    if mode == "start" {
+        *s = View {
+            src,
+            dst,
+            created,
+            ..Default::default()
+        }
+    }
+    s.active = true;
+    s.message.clear();
+    s.phase = "탐색 중".into();
+    s.bytes = 0;
+    s.rate = 0.;
+    s.eta = 0.;
+    std::thread::spawn(move || {
+        let result = run(&path, &mode);
+        let saved = db(&path).and_then(|c| restore(&c));
+        let mut s = STATE.lock().unwrap();
+        match result {
+            Ok(()) => s.phase = "완료".into(),
+            Err(e) => {
+                if let Ok(v) = saved {
+                    *s = v
+                }
+                s.message = format!("{e:#}");
+                if !s.src.is_empty() && s.phase != "완료" {
+                    s.phase = "중지됨".into()
+                }
+            }
+        }
+        s.active = false;
+        s.paused = false;
+        s.stopping = false;
+        s.file.clear();
+    });
+    Ok(())
+}
+#[tauri::command]
+async fn errors(export: bool, offset: u64) -> Result<Vec<(String, String)>, String> {
+    let path = projects::file(*projects::CURRENT.lock().unwrap());
+    let target = if export {
+        let Some(f) = rfd::AsyncFileDialog::new()
+            .set_file_name("FileSync-errors.csv")
+            .save_file()
+            .await
+        else {
+            return Ok(vec![]);
+        };
+        Some(f.path().to_owned())
+    } else {
+        None
+    };
+    tauri::async_runtime::spawn_blocking(move||->anyhow::Result<_>{
+ let c=db(&path)?;
+ let mut q=c.prepare("SELECT job.src,files.path,error FROM files,job WHERE status=3 ORDER BY id LIMIT ? OFFSET ?")?;
+ let rows=q.query_map(rusqlite::params![if export{-1}else{100},offset],|r|Ok((Path::new(&r.get::<_,String>(0)?).join(r.get::<_,String>(1)?).display().to_string(),r.get::<_,String>(2)?)))?;
+ let mut list=vec![];
+ if let Some(p)=target{
+ let mut f=std::fs::File::create_new(p)?;
+ writeln!(f,"\u{feff}파일,오류")?;
+ for row in rows{let(a,b)=row?;writeln!(f,"\"{}\",\"'{}\"",a.replace('"',"\"\""),b.replace('"',"\"\""))?;}
+ }else{for row in rows{list.push(row?)}}
+ Ok(list)
+ }).await.map_err(msg)?.map_err(msg)
+}
+fn main() {
+    tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let mut s = STATE.lock().unwrap();
+                if s.active {
+                    api.prevent_close();
+                    s.stopping = true;
+                    s.paused = false;
+                    let w = window.clone();
+                    std::thread::spawn(move || {
+                        while STATE.lock().unwrap().active {
+                            std::thread::sleep(std::time::Duration::from_millis(50))
+                        }
+                        let _ = w.destroy();
+                    });
+                }
+            }
+        })
+        .setup(|app| {
+            let dir = app.path().app_local_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let lock = std::fs::File::options()
+                .create(true)
+                .write(true)
+                .open(dir.join("instance.lock"))?;
+            if lock.try_lock().is_err() {
+                rfd::MessageDialog::new()
+                    .set_description("FileSync가 이미 실행 중입니다.")
+                    .show();
+                std::process::exit(0)
+            }
+            app.manage(lock);
+            DB.set(dir).unwrap();
+            projects::init()?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            projects::projects,
+            projects::configure,
+            snapshot,
+            pick,
+            inspect,
+            action,
+            errors
+        ])
+        .run(tauri::generate_context!())
+        .expect("FileSync");
+}
+
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

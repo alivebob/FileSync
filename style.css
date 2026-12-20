@@ -1,0 +1,41 @@
+@import "tailwindcss" source(none);
+@source "./ui.tsx";
+body{font:14px/1.55 "Segoe UI","Malgun Gothic",sans-serif;background:#f3f6fb;color:#192e4b;font-variant-numeric:tabular-nums}
+i,.folder{display:grid;place-items:center;border-radius:12px;background:#2462eb;color:white;width:42px;height:42px}
+.folder,.badge{background:#edf4ff;color:#225ed7}
+.badge{border-radius:18px;padding:5px 13px;font-weight:700}
+section{background:white;border:1px solid #dfe6ef;border-radius:18px;box-shadow:0 3px 8px #23487506;overflow:hidden}
+.row{display:flex;gap:16px;align-items:center;padding:18px 21px;border-bottom:1px solid #edf1f7}
+small{font-size:13px;color:#65768d}
+button,select{background:white;display:flex;align-items:center;justify-content:center;gap:7px;border:1px solid #d9e1ec;padding:9px 16px;border-radius:10px;font-weight:600;cursor:pointer}
+button svg{width:17px;height:17px}
+button:hover:enabled,select:hover:enabled{background:#eaf2ff}
+button:disabled{opacity:.48;cursor:default}
+button.primary{background:#215fe5;color:white;border-color:transparent;padding:12px 26px}
+button.primary:hover:enabled{background:#154dc2}
+select{padding:4px 10px}
+.stat{padding-left:19px;border-left:1px solid #e6ebf3}
+.stat:first-child{border:0;padding-left:0}
+.stat div{font-weight:700;font-size:23px}
+@media(max-height:700px){main.mx-auto{padding-block:12px}.row{padding-block:12px}}
+.shell{display:grid;grid-template-columns:248px minmax(0,1fr);min-height:100vh}
+aside{display:flex;flex-direction:column;position:sticky;top:0;height:100vh;background:white;border-right:1px solid #dde5f0;padding:24px 16px}
+aside header{margin:0 4px 26px}
+nav{overflow-y:auto}
+.project{display:flex;align-items:center;gap:2px;border-radius:12px;padding:3px 5px;margin-bottom:4px}
+.project:hover{background:#f4f7fb}
+.project.selected{background:#eaf2ff;color:#1856ce}
+.project button,button.icon{border:none;background:transparent;padding:9px;color:inherit}
+.project .open{flex:1;min-width:0;text-align:left;gap:10px}
+.project small{font-weight:400;font-size:12px}
+button.remove{color:#8293ac;padding:7px}
+button.remove:hover:enabled{color:#b91c1c;background:#fee2e2}
+button.danger,button.danger:hover:enabled{color:white;background:#c52f39}
+.empty,.overlay{display:flex;align-items:center;justify-content:center;flex-direction:column}
+.empty{min-height:94vh}
+.empty>svg{color:#2462eb}
+.overlay{position:fixed;inset:0;background:#12264450;z-index:10}
+form{width:410px;background:white;border-radius:18px;padding:26px;box-shadow:0 15px 55px #16254622}
+form input{display:block;border:1px solid #cad5e2;border-radius:9px;padding:12px;width:100%;margin-top:7px;outline-color:#2462eb}
+.content{min-width:0}
+@media(max-width:1030px){.shell{grid-template-columns:215px minmax(0,1fr)}main.mx-auto{padding-inline:18px}}
