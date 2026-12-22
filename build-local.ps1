@@ -4,3 +4,5 @@ $env:Path="$vc\bin\Hostx86\x64;$vc\bin\Hostx86\x86;$sdk\bin\10.0.17763.0\x64;$en
 $env:LIB="$vc\lib\x64;$sdk\Lib\10.0.17763.0\ucrt\x64;$sdk\Lib\10.0.17763.0\um\x64"
 $env:INCLUDE="$vc\include;$sdk\Include\10.0.17763.0\ucrt;$sdk\Include\10.0.17763.0\um;$sdk\Include\10.0.17763.0\shared"
 $env:CC="$vc\bin\Hostx86\x64\cl.exe"
+$env:CXX=$env:CC
+$env:INCLUDE+=";$sdk\Include\10.0.17763.0\winrt"

@@ -19,17 +19,33 @@ fn snapshot() -> View {
     STATE.lock().unwrap().clone()
 }
 #[tauri::command]
-async fn pick() -> Option<String> {
-    rfd::AsyncFileDialog::new()
-        .pick_folder()
+async fn pick(window: tauri::Window) -> Result<Option<String>, String> {
+    let owner = window.hwnd().map_err(msg)?.0 as usize;
+    tauri::async_runtime::spawn_blocking(move || {
+        std::thread::spawn(move || mtp::pick(owner).map_err(msg))
+            .join()
+            .map_err(|_| "폴더 선택 실패".to_string())?
+    })
+    .await
+    .map_err(msg)?
+}
+#[tauri::command]
+async fn browse_mtp(folder: String) -> Result<Vec<(String, String)>, String> {
+    tauri::async_runtime::spawn_blocking(move || mtp::browse(&folder).map_err(msg))
         .await
-        .map(|p| p.path().display().to_string())
+        .map_err(msg)?
 }
 #[tauri::command]
 async fn inspect(folder: String) -> Result<[u64; 6], String> {
-    tauri::async_runtime::spawn_blocking(move || inspect_counts(Path::new(&folder)).map_err(msg))
-        .await
-        .map_err(msg)?
+    tauri::async_runtime::spawn_blocking(move || {
+        if mtp::is(&folder) {
+            mtp::inspect(&folder).map_err(msg)
+        } else {
+            inspect_counts(Path::new(&folder)).map_err(msg)
+        }
+    })
+    .await
+    .map_err(msg)?
 }
 #[tauri::command]
 fn action(
@@ -62,6 +78,9 @@ fn action(
         "update" | "verify" | "deep" if !s.active && !s.phase.is_empty() => {}
         "start" | "resume" | "retry" if !s.active => {}
         _ => return Err("현재 상태에서 실행할 수 없습니다".into()),
+    }
+    if mode == "start" && moving && (mtp::is(&src) || mtp::is(&dst)) {
+        return Err("MTP는 복사만 지원합니다".into());
     }
     if mode == "start" {
         if !(1..=filter::ALL).contains(&kinds) {
@@ -184,6 +203,7 @@ fn main() {
             projects::configure,
             snapshot,
             pick,
+            browse_mtp,
             inspect,
             action,
             errors

@@ -84,7 +84,7 @@ pub(super) fn visit(
 }
 pub(super) fn refresh(
     c: &mut Connection,
-    source: &LocalSource,
+    source: &dyn Source,
     initial: &View,
     first: bool,
 ) -> Result<()> {
@@ -154,6 +154,7 @@ pub(super) fn refresh(
                     let incomplete = status == 0 || status == 3;
                     if incomplete
                         || initial.moving
+                        || (stamp == 0 && mtp::is(&initial.src))
                         || n != size
                         || m != Some(stamp)
                         || (has_issues && defects.query_row([id], |r| r.get::<_, bool>(0))?)
@@ -219,7 +220,13 @@ pub(super) fn refresh(
     Ok(())
 }
 
-pub(super) fn verify(c: &mut Connection, a: &Path, b: &Path, deep: bool) -> Result<()> {
+pub(super) fn verify(
+    c: &mut Connection,
+    a: &Path,
+    b: &Path,
+    deep: bool,
+    route: Option<&mtp::Route>,
+) -> Result<()> {
     let tx = c.transaction()?;
     tx.execute("DELETE FROM issues", [])?;
     let (mut checked, mut bad, mut unavailable) = (0u64, 0u64, 0u64);
@@ -235,6 +242,12 @@ pub(super) fn verify(c: &mut Connection, a: &Path, b: &Path, deep: bool) -> Resu
             let label: String = r.get(3)?;
             let path = b.join(&label);
             let result = (|| -> Result<()> {
+                if let Some(r) = route {
+                    if !r.verify(&key, &label, size, deep)? {
+                        unavailable += 1;
+                    }
+                    return Ok(());
+                }
                 ensure!(
                     path.is_file() && !reparse(&path)? && path.canonicalize()?.starts_with(b),
                     "타겟 파일 없음 또는 경로 변경"
@@ -268,7 +281,11 @@ pub(super) fn verify(c: &mut Connection, a: &Path, b: &Path, deep: bool) -> Resu
             }
         }
     }
-    let n = count(b, true)?;
+    let n = if let Some(r) = route {
+        r.count()?
+    } else {
+        count(b, true)?
+    };
     tx.execute("UPDATE job SET target=?", [n])?;
     let message = format!(
         "{} 검증 {}건 · 이상 {}건{}",

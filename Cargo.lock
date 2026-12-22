@@ -824,6 +824,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "cc",
  "chrono",
  "nom-exif",
  "rfd",

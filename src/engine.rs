@@ -14,6 +14,8 @@ use tempfile::NamedTempFile;
 #[cfg(test)]
 use walkdir::WalkDir;
 mod incremental;
+pub mod mtp;
+mod wpd;
 use incremental as inc;
 
 #[derive(Default, Clone, Serialize)]
@@ -239,6 +241,25 @@ fn hash(mut f: impl Read) -> Result<blake3::Hash> {
     Ok(h.finalize())
 }
 
+fn media_date(
+    source: &dyn Source,
+    key: &str,
+    media: &Media,
+    created: u8,
+) -> Result<chrono::NaiveDate> {
+    let fallback: DateTime<Local> = if created == 1 {
+        media.created.context("생성일 없음")?
+    } else {
+        media.modified
+    }
+    .into();
+    Ok(if created == 2 {
+        source.captured(key)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| fallback.date_naive()))
+}
 fn plan_file(
     source: &dyn Source,
     key: &str,
@@ -246,18 +267,7 @@ fn plan_file(
     created: u8,
 ) -> Result<(Media, PathBuf, Option<String>)> {
     let media = source.open(key)?;
-    let fallback: DateTime<Local> = if created == 1 {
-        media.created.context("생성일 없음")?
-    } else {
-        media.modified
-    }
-    .into();
-    let date = if created == 2 {
-        source.captured(key)
-    } else {
-        None
-    }
-    .unwrap_or_else(|| fallback.date_naive());
+    let date = media_date(source, key, &media, created)?;
     let mut dir = dst.to_owned();
     for part in ["%Y", "%m"] {
         dir.push(date.format(part).to_string());
@@ -805,8 +815,18 @@ fn copy_group(
 pub fn run(path: &Path, mode: &str) -> Result<()> {
     let mut c = db(path)?;
     let initial = state().clone();
-    let (a, b) = roots(&initial.src, &initial.dst, path)?;
-    let ids = format!("{}-{}", identity(&a)?, identity(&b)?);
+    let route = if mtp::is(&initial.src) || mtp::is(&initial.dst) {
+        Some(mtp::Route::open(&initial, path, mode)?)
+    } else {
+        None
+    };
+    let (a, b, ids) = if let Some(r) = &route {
+        (r.a.clone(), r.b.clone(), r.ids.clone())
+    } else {
+        let (a, b) = roots(&initial.src, &initial.dst, path)?;
+        let ids = format!("{}-{}", identity(&a)?, identity(&b)?);
+        (a, b, ids)
+    };
     let source = LocalSource(a.clone(), initial.kinds);
     ensure!(
         (1..=super::filter::ALL).contains(&initial.kinds),
@@ -833,10 +853,16 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
     }
     let ready: bool = c.query_row("SELECT ready FROM job", [], |r| r.get(0))?;
     if matches!(mode, "verify" | "deep") {
-        return inc::verify(&mut c, &a, &b, mode == "deep");
+        return inc::verify(&mut c, &a, &b, mode == "deep", route.as_ref());
     }
     if !ready || mode == "update" {
-        inc::refresh(&mut c, &source, &initial, !ready && mode != "update")?;
+        let remote_source = route.as_ref().map(|r| r.source(&initial));
+        inc::refresh(
+            &mut c,
+            remote_source.as_deref().unwrap_or(&source),
+            &initial,
+            !ready && mode != "update",
+        )?;
     }
     if mode == "update" {
         return Ok(());
@@ -848,7 +874,7 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
             [],
             |r| r.get::<_, bool>(0),
         )? {
-        let n = count(&b, true)?;
+        let n = if let Some(r)=&route{r.count()?}else{count(&b,true)?};
         c.execute("UPDATE job SET target=?", [n])?;
         n
     } else {
@@ -898,10 +924,16 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
             let Some(first) = group.first() else { break };
             state().file = first.key.clone();
             ensure!(
-                format!("{}-{}", identity(&a)?, identity(&b)?) == ids,
+                if let Some(r) = &route {
+                    r.connected()
+                } else {
+                    format!("{}-{}", identity(&a)?, identity(&b)?) == ids
+                },
                 "드라이브가 변경되었습니다"
             );
-            let results = if initial.moving {
+            let results = if let Some(r) = &route {
+                vec![(first.id, r.transfer(&initial, first))]
+            } else if initial.moving {
                 let fast = if same_volume && group.len() > 1 {
                     direct_group(&mut c, &group, &source, &b, initial.created, &ids)?
                 } else {
@@ -924,8 +956,10 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
                     Ok((k, p, h)) => (k, p, h, String::new()),
                     Err(e) => {
                         check()?;
-                        if !a.is_dir()
-                            || !b.is_dir()
+                        if (route.is_none() && (!a.is_dir() || !b.is_dir()))
+                            || (route
+                                .as_ref()
+                                .is_some_and(|r| e.is::<wpd::DeviceError>() || !r.connected()))
                             || matches!(
                                 e.downcast_ref::<std::io::Error>()
                                     .and_then(|e| e.raw_os_error()),
