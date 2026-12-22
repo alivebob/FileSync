@@ -1,6 +1,6 @@
 import React,{useState,useEffect} from 'react'
 import {createRoot} from 'react-dom/client'
-import {ArrowRightLeft,FolderOpen,FolderInput,CalendarDays,Play,Pause,Square,RotateCw,Download,Check,Plus,Pencil,Trash2,ChevronRight,AlertCircle,CheckCircle2,ArrowDown,HardDrive,X} from 'lucide-react'
+import {ArrowRightLeft,FolderOpen,FolderInput,CalendarDays,Play,Pause,Square,RotateCw,RefreshCw,ShieldCheck,Download,Check,Plus,Pencil,Trash2,ChevronRight,AlertCircle,CheckCircle2,ArrowDown,HardDrive,X} from 'lucide-react'
 import './style.css'
 const call=(cmd:string,data={})=>(window as any).__TAURI__.core.invoke(cmd,data)
 const fmt=(n:number)=>n?.toLocaleString('ko-KR')??'—'
@@ -59,6 +59,7 @@ const selectedCount=(bins:number[],mask:number)=>bins.reduce((sum,n,i)=>sum+((ma
 function Job({id,s,set,initial,title}:any){
  const [draft,edit]=useState<any>(initial),[notice,warn]=useState(''),[rows,show]=useState<any>(null),[page,go]=useState(0)
  const latest=React.useRef<any>(initial)
+ const [verify,askVerify]=useState(false),[issues,showIssues]=useState(false)
  const [confirmMove,confirm]=useState('')
  function save(v:any){
  latest.current=v;edit(v)
@@ -100,9 +101,11 @@ function Job({id,s,set,initial,title}:any){
  try{warn('');await call('action',{id,moving:!!d.moving,kinds,mode,src:d.src||'',dst:d.dst||'',created:d.created??2});set(await call('snapshot'));latest.current=null;edit(null);show(null)}
  catch(e){warn(String(e))}
  }
- async function list(p:number){try{show(await call('errors',{export:false,offset:p*100}));go(p)}catch(e){warn(String(e))}}
+ async function list(p:number,verification=issues){try{show(await call('errors',{export:false,offset:p*100,verification}));showIssues(verification);go(p)}catch(e){warn(String(e))}}
  const status=s.stopping?'중지 중':s.paused?'일시정지':d.phase==='완료'&&d.errors?'완료 · 오류 있음':d.phase||'준비'
  const stats=[['성공',(d.copied||0)+(d.skipped||0),'#078466'],['중복 포함',d.skipped,'#53657e'],['오류',d.errors,'#cc4850'],['남음',(d.total||0)-done,'#203450']]
+ const resume=['중지됨','진행 대기'].includes(s.phase)
+ const checking=busy&&['백업 검증 중','소스 탐색 중','탐색 중'].includes(s.phase)
  const eta=Math.round(d.eta||0)
  return <main className="mx-auto max-w-5xl px-8 py-6">
  {title}
@@ -110,7 +113,7 @@ function Job({id,s,set,initial,title}:any){
  {['src','dst'].map((k,i)=> <div key={k} className="row">
  <span className="folder">{i?<FolderInput/>:<FolderOpen/>}</span>
  <div className="min-w-0 flex-1"><small>{i?'타겟 폴더':'소스 폴더 · 백업 대상'}</small><div className={'truncate font-semibold '+(!d[k]?'text-slate-400':'')} title={d[k]}>{d[k]||(i?'저장할 폴더를 선택하세요':'복사할 폴더를 선택하세요')}</div></div>
- <strong>{d[k]?(d[i?'target':'total']==null?'탐색 중':fmt(d[i?'target':'total'])+'개'):'—'}</strong>
+ <strong title={i?'마지막 집계 기준 · 백업 검증 시 갱신':'선택한 종류 기준'}>{!i&&!config?fmt(d.seen??d.total)+'개':d[k]?(d[i?'target':'total']==null?'탐색 중':fmt(d[i?'target':'total'])+'개'):'—'}</strong>
  <button disabled={!config} onClick={()=>choose(k)}>폴더 선택</button></div>)}
  <div className="filters" role="group" aria-label="백업 파일 종류">
  <span>파일 종류</span>
@@ -126,8 +129,11 @@ function Job({id,s,set,initial,title}:any){
  <label className="flex items-center gap-2">작업 방식<select className={d.moving?'moving':''} disabled={!config} value={d.moving?'move':'copy'} onChange={e=>save({...d,moving:e.target.value==='move'})}><option value="copy">복사</option><option value="move">이동</option></select></label>
  <small className="ml-auto">저장 형식　 <b>YYYY　/　MM　/　파일명</b></small></div>
  </section>
- <section className="mt-4 p-5">
- <div className="flex items-center gap-3"><span className="badge">{status}</span><span>{fmt(done)} / {fmt(d.total||0)} 파일</span><b className="ml-auto text-2xl text-blue-600">{pct.toFixed(2)}%</b></div>
+ <section className="mt-4 p-5 progress">
+ {!config&&<div className="syncmeta">
+ <span>{d.updated?<>신규 <b>{fmt(d.added)}</b>　변경·재검사 <b>{fmt(d.changed)}</b>　미처리·오류 <b>{fmt(d.carry)}</b></>:checking?'파일 확인 중':'전체 작업'}</span>
+ <span>마지막 동기화　{d.synced||'—'}</span></div>}
+ <div className="flex items-center gap-3"><span className="badge">{status}</span><span>{checking?(s.phase==='소스 탐색 중'?fmt(d.seen)+'개 확인 중':'확인 중'):d.updated&&d.total===0?'처리할 파일이 없습니다':(d.updated?'이번 작업　':'')+fmt(done)+' / '+fmt(d.total||0)+' 파일'}</span><b className="ml-auto text-2xl text-blue-600">{checking?'':pct.toFixed(2)+'%'}</b></div>
  <div className="bg-slate-100 rounded-full my-4 overflow-hidden"><div className="h-3 rounded-full bg-blue-600 transition-all" style={{width:pct+'%'}}/></div>
  <div className="grid grid-cols-4 my-5">{stats.map(([label,n,color])=><div className="stat" key={label}><small>{label}</small><div style={{color}}>{fmt(n||0)}</div></div>)}</div>
  <div className="flex items-center gap-4 border-t border-slate-100 pt-4">
@@ -135,22 +141,26 @@ function Job({id,s,set,initial,title}:any){
  <small>{busy&&s.rate?(d.moving?s.rate:s.rate/1048576).toFixed(1):'—'} {d.moving?'파일/초':'MB/s'}　　 남은 시간　{busy&&eta?Math.floor(eta/3600)+'시간 '+Math.floor(eta%3600/60)+'분 '+eta%60+'초':'—'}</small></div>
  </section>
  <div role="status" className="mt-3 text-sm text-red-600 break-all">{notice||d.message}</div>
- <footer className="flex gap-2 mt-5">
- <button disabled={!d.errors} onClick={()=>list(0)}><AlertCircle/>오류 목록 ({fmt(d.errors||0)})</button><div className="flex-1"/>
+ {!config&&d.verification&&<div className="audit">{d.verification}{d.issues>0&&<button onClick={()=>list(0,true)}>이상 목록</button>}</div>}
+ <footer className="actions flex flex-wrap gap-2 mt-4">
+ <button disabled={!d.errors} onClick={()=>list(0,false)}><AlertCircle/>오류 목록 ({fmt(d.errors||0)})</button><div className="flex-1"/>
  {busy?<><button disabled={s.stopping} onClick={()=>act('stop')}><Square/>중지</button><button className="primary" disabled={s.stopping} onClick={()=>act('pause')}>{s.paused?<Play/>:<Pause/>}{s.paused?'재개':'일시정지'}</button></>:config?<>{s.phase&&<button onClick={()=>{save(null);warn('')}}>돌아가기</button>}<button className="primary" disabled={!d.src||!d.dst||!bins||!d.total||d.target==null} onClick={()=>act('start')}><Play/>{d.moving?'이동':'복사'} 시작</button></>:<>
- <button onClick={()=>{warn('');save({kinds,moving:!!s.moving,src:s.src,dst:s.dst,created:2,total:s.total,target:s.target})}}>새 작업</button>
- {s.phase==='중지됨'?<button className="primary" onClick={()=>act('resume')}><Play/>이어서 진행</button>:s.errors>0?<button className="primary" onClick={()=>act('retry')}><RotateCw/>오류 재시도</button>:null}</>}
+ <button onClick={()=>askVerify(true)}><ShieldCheck/>백업 검증</button>
+ <button onClick={()=>{warn('');save({kinds,moving:!!s.moving,src:s.src,dst:s.dst,created:s.created??2,total:s.seen??s.total,target:s.target})}}>새 작업</button>
+ <button className={resume?'':'primary'} onClick={()=>act('update')} title="소스를 비교하고 처리 목록만 갱신합니다"><RefreshCw/>소스 업데이트</button>
+ {resume?<button className="primary" onClick={()=>act('resume')}><Play/>이어서 진행</button>:s.errors>0?<button className="primary" onClick={()=>act('retry')}><RotateCw/>오류 재시도</button>:null}</>}
  </footer>
- {draft&&s.phase==='중지됨'&&<p className="text-right mt-3">작업 시작 시 이전 작업의 재개 기록이 교체됩니다.</p>}
+ {draft&&resume&&<p className="text-right mt-3">작업 시작 시 이전 작업의 재개 기록이 교체됩니다.</p>}
+ {verify&&<div className="overlay"><section className="p-6 max-w-lg"><h2 className="font-bold text-lg">백업 검증</h2><p className="my-4">작업 이력에 기록된 타겟 파일의 경로와 크기를 검사합니다. 내용 검증은 원본이 남아 있는 파일의 BLAKE3 해시도 비교합니다. 대용량 파일은 시간이 걸릴 수 있습니다.</p><p>검증은 파일을 변경하지 않습니다. 소스 업데이트를 누르면 복구 가능한 파일이 작업 목록에 포함됩니다.</p><div className="flex justify-end gap-2 mt-5"><button onClick={()=>askVerify(false)}>취소</button><button onClick={()=>{askVerify(false);act('deep')}}>내용 검증</button><button className="primary" onClick={()=>{askVerify(false);act('verify')}}>빠른 검증</button></div></section></div>}
  {confirmMove&&<div className="overlay" role="alertdialog" aria-modal="true" aria-labelledby="move-heading" onKeyDown={e=>{if(e.key==='Escape')confirm('')}}>
  <section className="p-6 max-w-lg break-all"><h2 id="move-heading" className="text-xl font-bold mb-4">파일을 이동할까요?</h2>
  <p className="mb-2">소스　{d.src}</p><p className="mb-4">타겟　{d.dst}</p>
  <p className="text-red-700 font-semibold">파일을 타겟으로 이동하면 소스에 남지 않습니다. 동일한 중복 파일은 내용 검증 후 원본을 영구 삭제합니다.</p>
  <p className="mt-2">중지해도 이미 이동한 파일은 되돌아오지 않습니다.</p>
  <div className="flex justify-end gap-2 mt-6"><button autoFocus onClick={()=>confirm('')}>취소</button><button className="danger" onClick={()=>act(confirmMove,true)}>확인 후 이동</button></div></section></div>}
- {rows&&<div className="fixed inset-0 bg-slate-900/35 grid place-items-center"><section className="p-6 w-11/12"><header className="flex items-center justify-between mb-4"><b>오류 목록 · {fmt(s.errors)}건</b><button onClick={()=>show(null)}><X/></button></header>
+ {rows&&<div className="fixed inset-0 bg-slate-900/35 grid place-items-center"><section className="p-6 w-11/12"><header className="flex items-center justify-between mb-4"><b>{issues?'검증 이상':'오류 목록'} · {fmt(issues?s.issues:s.errors)}건</b><button onClick={()=>show(null)}><X/></button></header>
  <div className="h-[50vh] overflow-auto">{rows.map(([p,e]:string[])=><div key={p} className="break-all border-b border-slate-100 py-3">{p}<p className="text-red-600">{e}</p></div>)}</div>
- <footer className="flex gap-2 mt-4"><button onClick={()=>call('errors',{export:true,offset:0}).catch((e:any)=>alert(String(e)))}><Download/>CSV 내보내기</button><button disabled={!page} onClick={()=>list(page-1)}>이전</button><button disabled={s.errors<=100*(page+1)} onClick={()=>list(page+1)}>다음</button><button className="primary ml-auto" disabled={busy||s.phase!=='완료'} onClick={()=>act('retry')}>오류 재시도</button></footer></section></div>}
+ <footer className="flex gap-2 mt-4"><button onClick={()=>call('errors',{export:true,offset:0,verification:issues}).catch((e:any)=>alert(String(e)))}><Download/>CSV 내보내기</button><button disabled={!page} onClick={()=>list(page-1)}>이전</button><button disabled={(issues?s.issues:s.errors)<=100*(page+1)} onClick={()=>list(page+1)}>다음</button><button className="primary ml-auto" disabled={issues||busy||s.phase!=='완료'} onClick={()=>act('retry')}>오류 재시도</button></footer></section></div>}
  </main>
 }
 createRoot(document.getElementById('root')!).render(<Workspace/>)

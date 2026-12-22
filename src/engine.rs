@@ -11,7 +11,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tempfile::NamedTempFile;
+#[cfg(test)]
 use walkdir::WalkDir;
+mod incremental;
+use incremental as inc;
 
 #[derive(Default, Clone, Serialize)]
 pub struct View {
@@ -23,6 +26,14 @@ pub struct View {
     pub phase: String,
     pub message: String,
     pub total: u64,
+    pub seen: u64,
+    pub added: u64,
+    pub changed: u64,
+    pub carry: u64,
+    pub synced: String,
+    pub updated: String,
+    pub verification: String,
+    pub issues: u64,
     pub target: u64,
     pub copied: u64,
     pub skipped: u64,
@@ -79,6 +90,7 @@ pub fn db(path: &Path) -> Result<Connection> {
             ))?;
         }
     }
+    inc::schema(&c)?;
     Ok(c)
 }
 pub fn restore(c: &Connection) -> Result<View> {
@@ -110,7 +122,7 @@ pub fn restore(c: &Connection) -> Result<View> {
         s.moving = moving;
         s.target = n;
         for pair in c
-            .prepare("SELECT status,count(*) FROM files GROUP BY status")?
+            .prepare("SELECT status,count(*) FROM files WHERE batch=coalesce((SELECT batch FROM cycle),0) GROUP BY status")?
             .query_map([], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, u64>(1)?)))?
         {
             let (k, n) = pair?;
@@ -129,11 +141,13 @@ pub fn restore(c: &Connection) -> Result<View> {
         }
         .into();
     }
+    inc::summary(c, &mut s)?;
     Ok(s)
 }
 fn reparse(p: &Path) -> Result<bool> {
     Ok(fs::symlink_metadata(p)?.file_attributes() & 0x400 != 0)
 }
+#[cfg(test)]
 fn walk(root: &Path) -> impl Iterator<Item = Result<PathBuf>> {
     WalkDir::new(root)
         .follow_root_links(false)
@@ -148,30 +162,28 @@ fn walk(root: &Path) -> impl Iterator<Item = Result<PathBuf>> {
 pub fn count(root: &Path, controlled: bool) -> Result<u64> {
     ensure!(root.is_dir() && !reparse(root)?, "일반 폴더를 선택하세요");
     let mut n = 0;
-    for item in walk(root) {
-        if controlled {
-            check()?
-        }
-        item?;
-        n += 1
-    }
+    inc::visit(root, controlled, &mut |_, _| {
+        n += 1;
+        Ok(())
+    })?;
     Ok(n)
 }
 pub fn inspect_counts(root: &Path) -> Result<[u64; 6]> {
     ensure!(root.is_dir() && !reparse(root)?, "일반 폴더를 선택하세요");
     let mut bins = [0; 6];
-    for item in walk(root) {
-        bins[super::filter::kind(&item?).trailing_zeros() as usize] += 1;
-    }
+    inc::visit(root, false, &mut |p, _| {
+        bins[super::filter::kind(p).trailing_zeros() as usize] += 1;
+        Ok(())
+    })?;
     Ok(bins)
 }
 trait Source {
     fn captured(&self, key: &str) -> Option<chrono::NaiveDate>;
-    fn scan(&self, visit: &mut dyn FnMut(String, u64) -> Result<()>) -> Result<()>;
+    fn scan(&self, visit: &mut dyn FnMut(String, u64, u64) -> Result<()>) -> Result<()>;
     fn open(&self, key: &str) -> Result<Media>;
 }
 struct Media {
-    reader: Box<dyn Read>,
+    reader: Box<dyn Read + Send>,
     size: u64,
     modified: SystemTime,
     created: Option<SystemTime>,
@@ -181,22 +193,20 @@ impl Source for LocalSource {
     fn captured(&self, key: &str) -> Option<chrono::NaiveDate> {
         super::capture::captured(&self.0.join(key))
     }
-    fn scan(&self, visit: &mut dyn FnMut(String, u64) -> Result<()>) -> Result<()> {
-        for p in walk(&self.0) {
-            check()?;
-            let p = p?;
-            if super::filter::kind(&p) & self.1 == 0 {
-                continue;
+    fn scan(&self, visit: &mut dyn FnMut(String, u64, u64) -> Result<()>) -> Result<()> {
+        inc::visit(&self.0, true, &mut |p, m| {
+            if super::filter::kind(p) & self.1 != 0 {
+                visit(
+                    p.strip_prefix(&self.0)?
+                        .to_str()
+                        .context("지원하지 않는 파일명")?
+                        .into(),
+                    m.file_size(),
+                    m.last_write_time(),
+                )?;
             }
-            visit(
-                p.strip_prefix(&self.0)?
-                    .to_str()
-                    .context("지원하지 않는 파일명")?
-                    .into(),
-                p.metadata().map(|m| m.len()).unwrap_or(0),
-            )?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     fn open(&self, key: &str) -> Result<Media> {
         use std::os::windows::fs::OpenOptionsExt;
@@ -217,7 +227,7 @@ impl Source for LocalSource {
 }
 fn hash(mut f: impl Read) -> Result<blake3::Hash> {
     let mut h = blake3::Hasher::new();
-    let mut buf = vec![0; 262144];
+    let mut buf = [0u8; 65536];
     loop {
         check()?;
         let n = f.read(&mut buf)?;
@@ -302,7 +312,7 @@ fn copy_planned(
     }
     let mut temp = NamedTempFile::new_in(out.parent().context("저장 경로 없음")?)?;
     let mut h = blake3::Hasher::new();
-    let mut buf = vec![0; 1024 * 1024];
+    let mut buf = vec![0; media.size.clamp(1, 1024 * 1024) as usize];
     let mut written = 0;
     loop {
         check()?;
@@ -317,6 +327,7 @@ fn copy_planned(
     }
     ensure!(written == media.size, "원본 크기 변경");
     temp.as_file().set_modified(media.modified)?;
+    // Flush before publishing. Never remove a source on a buffered-only copy.
     temp.as_file().sync_all()?;
     let digest = h.finalize();
     ensure!(hash(temp.reopen()?)? == digest, "복사본 검증 실패");
@@ -550,6 +561,18 @@ fn move_one(
         if let Some(out) = recover_rename(c, id, &src, b)? {
             return Ok((1, out, String::new()));
         }
+        // Never remove a file replaced after the user reviewed the queue.
+        let (size, stamp): (u64, Option<u64>) =
+            c.query_row("SELECT size,modified FROM files WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        if let Some(stamp) = stamp {
+            let m = fs::symlink_metadata(&src)?;
+            ensure!(
+                m.last_write_time() == stamp && m.len() == size,
+                "파일이 변경됐습니다. 소스 업데이트 후 진행하세요"
+            );
+        }
         let (media, out, duplicate) = plan_file(source, key, b, date)?;
         let result = if duplicate.is_some() {
             copy_planned((media, out, duplicate))?
@@ -623,6 +646,162 @@ fn identity(p: &Path) -> Result<String> {
     }
     Ok(format!("{}:{}:{}", info[7], info[11], info[12]))
 }
+type TransferResult = Result<(i32, String, String)>;
+struct PendingFile {
+    modified: Option<u64>,
+    id: i64,
+    key: String,
+    size: u64,
+}
+
+// Journal a bounded set of non-conflicting moves before touching any source.
+// After a crash recover_rename checks every recorded file ID independently.
+fn direct_group(
+    c: &mut Connection,
+    group: &[PendingFile],
+    source: &LocalSource,
+    b: &Path,
+    date: u8,
+    ids: &str,
+) -> Result<Vec<(i64, TransferResult)>> {
+    let mut plans = Vec::with_capacity(group.len());
+    let mut reserved = std::collections::HashSet::new();
+    let mut active=c.prepare_cached("SELECT EXISTS(SELECT 1 FROM pending_renames WHERE id=?1 UNION ALL SELECT 1 FROM pending_moves WHERE id=?1)")?;
+    for item in group {
+        check()?;
+        if active.query_row([item.id], |r| r.get::<_, bool>(0))? {
+            break;
+        }
+        let Ok((media, out, None)) = plan_file(source, &item.key, b, date) else {
+            break;
+        };
+        let src = source.0.join(&item.key);
+        if !reserved.insert(out.to_string_lossy().to_lowercase()) {
+            break;
+        }
+        let Ok(token) = identity(&src) else { break };
+        if item.modified.is_some_and(|stamp| {
+            media.size != item.size
+                || src.metadata().ok().map(|m| m.last_write_time()) != Some(stamp)
+        }) {
+            break;
+        }
+        drop(media);
+        plans.push((item.id, src, out, token));
+    }
+    drop(active);
+    if plans.len() < 2 {
+        return Ok(vec![]);
+    }
+    let tx = c.transaction()?;
+    {
+        let mut insert = tx.prepare("INSERT INTO pending_renames VALUES(?,?,?)")?;
+        for (id, _, out, token) in &plans {
+            insert.execute(params![id, out.to_str().context("타겟 경로 오류")?, token])?;
+        }
+    }
+    tx.commit()?;
+    let mut results = Vec::with_capacity(plans.len());
+    for (id, src, out, token) in plans {
+        if check().is_err() {
+            break;
+        }
+        let result = (|| -> Result<_> {
+            ensure!(
+                format!("{}-{}", identity(&source.0)?, identity(b)?) == ids,
+                "드라이브가 변경되었습니다"
+            );
+            ensure!(
+                !reparse(&src)?
+                    && src.canonicalize()?.starts_with(&source.0)
+                    && identity(&src)? == token,
+                "원본 경로 또는 파일 변경"
+            );
+            ensure!(
+                out.parent()
+                    .context("대상 폴더 없음")?
+                    .canonicalize()?
+                    .starts_with(b),
+                "타겟 경로 변경"
+            );
+            rename_only(&src, &out)?;
+            state().target += 1;
+            Ok((1, out.to_string_lossy().into_owned(), String::new()))
+        })();
+        if result.is_err() {
+            // Complete successful moves first. The regular path rechecks this
+            // intent and handles races, locks and genuine cross-volume moves.
+            break;
+        }
+        results.push((id, result))
+    }
+    Ok(results)
+}
+
+fn pending(c: &Connection, moving: bool) -> Result<Vec<PendingFile>> {
+    let mut q = c.prepare_cached(
+        "SELECT id,path,size,modified FROM files WHERE status=0 ORDER BY id LIMIT ?",
+    )?;
+    let mut rows = q.query([if moving { 32 } else { 4 }])?;
+    let mut group = Vec::new();
+    while let Some(r) = rows.next()? {
+        let file = PendingFile {
+            id: r.get(0)?,
+            key: r.get(1)?,
+            size: r.get(2)?,
+            modified: r.get(3)?,
+        };
+        let large = !moving && file.size > 2 * 1024 * 1024;
+        if large && !group.is_empty() {
+            break;
+        }
+        group.push(file);
+        if large {
+            break;
+        }
+    }
+    Ok(group)
+}
+// Resolve names in queue order. A second occurrence of a destination waits
+// for the first publish before we compare contents or assign a suffix.
+fn copy_group(
+    group: Vec<PendingFile>,
+    source: &LocalSource,
+    b: &Path,
+    date: u8,
+) -> Vec<(i64, TransferResult)> {
+    let mut plans = vec![];
+    let mut reserved = std::collections::HashSet::new();
+    for file in group {
+        let plan = plan_file(source, &file.key, b, date);
+        if let Ok((_, out, None)) = &plan {
+            if !reserved.insert(out.to_string_lossy().to_lowercase()) {
+                break;
+            }
+        }
+        plans.push((file.id, plan));
+    }
+    if plans.len() == 1 {
+        let (id, plan) = plans.pop().unwrap();
+        return vec![(id, plan.and_then(copy_planned))];
+    }
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = plans
+            .into_iter()
+            .map(|(id, plan)| (id, scope.spawn(move || plan.and_then(copy_planned))))
+            .collect();
+        jobs.into_iter()
+            .map(|(id, j)| {
+                (
+                    id,
+                    j.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("복사 작업 실패"))),
+                )
+            })
+            .collect()
+    })
+}
+
 pub fn run(path: &Path, mode: &str) -> Result<()> {
     let mut c = db(path)?;
     let initial = state().clone();
@@ -635,7 +814,7 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
     );
     if mode == "start" {
         let t = c.transaction()?;
-        t.execute_batch("DELETE FROM pending_renames;DELETE FROM pending_moves;DELETE FROM draft;DELETE FROM files;DELETE FROM job;CREATE TABLE IF NOT EXISTS roots(ids);DELETE FROM roots;")?;
+        t.execute_batch("DELETE FROM cycle;DELETE FROM checks;DELETE FROM issues;DELETE FROM pending_renames;DELETE FROM pending_moves;DELETE FROM draft;DELETE FROM files;DELETE FROM job;CREATE TABLE IF NOT EXISTS roots(ids);DELETE FROM roots;")?;
         t.execute("INSERT INTO roots VALUES(?)", [&ids])?;
         t.execute(
             "INSERT INTO job(src,dst,created,ready,target,kinds,moving) VALUES(?,?,?,0,0,?,?)",
@@ -653,22 +832,33 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
         ensure!(saved == ids, "이전 작업과 다른 폴더 또는 드라이브입니다");
     }
     let ready: bool = c.query_row("SELECT ready FROM job", [], |r| r.get(0))?;
-    if !ready {
-        let t = c.transaction()?;
-        state().total = 0;
-        {
-            let mut insert = t.prepare("INSERT INTO files(path,size) VALUES(?,?)")?;
-            source.scan(&mut |p, n| {
-                insert.execute(params![p, n])?;
-                state().total += 1;
-                Ok(())
-            })?;
-        }
-        t.execute("UPDATE job SET ready=1", [])?;
-        t.commit()?;
+    if matches!(mode, "verify" | "deep") {
+        return inc::verify(&mut c, &a, &b, mode == "deep");
     }
-    let n = count(&b, true)?;
-    c.execute("UPDATE job SET target=?", [n])?;
+    if !ready || mode == "update" {
+        inc::refresh(&mut c, &source, &initial, !ready && mode != "update")?;
+    }
+    if mode == "update" {
+        return Ok(());
+    }
+    let n = if mode == "start"
+        || !ready
+        || c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_renames UNION ALL SELECT 1 FROM pending_moves UNION ALL SELECT 1 FROM interrupted)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+        let n = count(&b, true)?;
+        c.execute("UPDATE job SET target=?", [n])?;
+        n
+    } else {
+        initial.target
+    };
+    if initial.moving {
+        c.execute_batch("PRAGMA synchronous=FULL;")?;
+    }
+
+    c.execute("INSERT OR IGNORE INTO interrupted VALUES(1)", [])?;
     if mode == "retry" {
         c.execute("UPDATE files SET status=0,error=NULL WHERE status=3", [])?;
     }
@@ -689,91 +879,126 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
     }
     let started = Instant::now();
     let mut done = 0;
-    loop {
-        check()?;
-        use rusqlite::OptionalExtension;
-        let next = c
-            .query_row(
-                "SELECT id,path FROM files WHERE status=0 ORDER BY id LIMIT 1",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        let Some((id, key)) = next else { break };
-        state().file = key.clone();
-        ensure!(
-            format!("{}-{}", identity(&a)?, identity(&b)?) == ids,
-            "드라이브가 변경되었습니다"
-        );
-        let (status, out, digest, error) = match if initial.moving {
-            move_one(&mut c, id, &source, &key, &b, initial.created, &ids)
-        } else {
-            plan_file(&source, &key, &b, initial.created).and_then(copy_planned)
-        } {
-            Ok((k, p, h)) => (k, p, h, String::new()),
-            Err(e) => {
-                check()?;
-                if !a.is_dir()
-                    || !b.is_dir()
-                    || matches!(
-                        e.downcast_ref::<std::io::Error>()
-                            .and_then(|e| e.raw_os_error()),
-                        Some(21 | 39 | 112 | 1167 | 1117 | 53 | 64)
-                    )
-                {
-                    return Err(e);
-                }
-                (3, String::new(), String::new(), format!("{e:#}"))
+    let same_volume =
+        initial.moving && identity(&a)?.split(':').next() == identity(&b)?.split(':').next();
+    let mut flush = Instant::now();
+    let outcome = (|| -> Result<()> {
+        loop {
+            if !initial.moving
+                && !c.is_autocommit()
+                && (done % 128 == 0
+                    || flush.elapsed() >= Duration::from_millis(500)
+                    || state().paused)
+            {
+                c.execute_batch("COMMIT")?;
+                flush = Instant::now();
             }
-        };
-        let t = c.transaction()?;
-        t.execute(
-            "UPDATE files SET status=?,error=?,out=? WHERE id=?",
-            params![status, error, out, id],
-        )?;
-        if status != 3 {
-            t.execute(
-                "INSERT OR REPLACE INTO history VALUES(?,?,?,?,?,datetime('now'))",
-                params![
-                    initial.src,
-                    key,
-                    initial.dst,
-                    out,
-                    (!digest.is_empty()).then_some(&digest)
-                ],
-            )?;
-        }
-        if initial.moving && status != 3 {
-            if digest.is_empty() {
-                t.execute("DELETE FROM pending_renames WHERE id=?", [id])?;
-                t.execute("UPDATE job SET target=?", [state().target])?;
+            check()?;
+            let group = pending(&c, initial.moving)?;
+            let Some(first) = group.first() else { break };
+            state().file = first.key.clone();
+            ensure!(
+                format!("{}-{}", identity(&a)?, identity(&b)?) == ids,
+                "드라이브가 변경되었습니다"
+            );
+            let results = if initial.moving {
+                let fast = if same_volume && group.len() > 1 {
+                    direct_group(&mut c, &group, &source, &b, initial.created, &ids)?
+                } else {
+                    vec![]
+                };
+                if !fast.is_empty() {
+                    fast
+                } else {
+                    check()?;
+                    let id = first.id;
+                    let result =
+                        move_one(&mut c, id, &source, &first.key, &b, initial.created, &ids);
+                    vec![(id, result)]
+                }
             } else {
-                t.execute("DELETE FROM pending_moves WHERE id=?", [id])?;
-            }
-        }
-        if status == 1 && !initial.moving {
-            t.execute("UPDATE job SET target=target+1", [])?;
-        }
-        t.commit()?;
-        let mut s = state();
-        match status {
-            1 => {
-                s.copied += 1;
-                if !initial.moving {
-                    s.target += 1
+                copy_group(group, &source, &b, initial.created)
+            };
+            for (id, result) in results {
+                let (status, out, digest, error) = match result {
+                    Ok((k, p, h)) => (k, p, h, String::new()),
+                    Err(e) => {
+                        check()?;
+                        if !a.is_dir()
+                            || !b.is_dir()
+                            || matches!(
+                                e.downcast_ref::<std::io::Error>()
+                                    .and_then(|e| e.raw_os_error()),
+                                Some(21 | 39 | 112 | 1167 | 1117 | 53 | 64)
+                            )
+                        {
+                            return Err(e);
+                        }
+                        (3, String::new(), String::new(), format!("{e:#}"))
+                    }
+                };
+                if c.is_autocommit() {
+                    c.execute_batch("BEGIN IMMEDIATE")?;
                 }
+                let t = &c;
+                let relative = Path::new(&out)
+                    .strip_prefix(&b)
+                    .unwrap_or(Path::new(&out))
+                    .to_string_lossy();
+                t.prepare_cached("UPDATE files SET status=?,error=?,out=? WHERE id=?")?
+                    .execute(params![status, error, relative, id])?;
+                if initial.moving && status != 3 {
+                    if digest.is_empty() {
+                        t.execute("DELETE FROM pending_renames WHERE id=?", [id])?;
+                        t.execute("UPDATE job SET target=?", [state().target])?;
+                    } else {
+                        t.execute("DELETE FROM pending_moves WHERE id=?", [id])?;
+                    }
+                }
+                if status == 1 && !initial.moving {
+                    t.execute("UPDATE job SET target=target+1", [])?;
+                }
+
+                let mut s = state();
+                match status {
+                    1 => {
+                        s.copied += 1;
+                        if !initial.moving {
+                            s.target += 1
+                        }
+                    }
+                    2 => s.skipped += 1,
+                    _ => s.errors += 1,
+                }
+                done += 1;
+                s.seconds = started.elapsed().as_secs_f64();
+                s.rate = (if initial.moving {
+                    done as f64
+                } else {
+                    s.bytes as f64
+                }) / s.seconds.max(0.001);
+                s.eta =
+                    s.seconds * (s.total - s.copied - s.skipped - s.errors) as f64 / done as f64;
             }
-            2 => s.skipped += 1,
-            _ => s.errors += 1,
+            if initial.moving {
+                c.execute_batch("COMMIT")?;
+            }
         }
-        done += 1;
-        s.seconds = started.elapsed().as_secs_f64();
-        s.rate = (if initial.moving {
-            done as f64
+        Ok(())
+    })();
+    if !c.is_autocommit() {
+        if initial.moving {
+            c.execute_batch("ROLLBACK")?
         } else {
-            s.bytes as f64
-        }) / s.seconds.max(0.001);
-        s.eta = s.seconds * (s.total - s.copied - s.skipped - s.errors) as f64 / done as f64;
+            c.execute_batch("COMMIT")?
+        }
+    }
+    outcome?;
+    c.execute("DELETE FROM interrupted", [])?;
+    if state().errors == 0 {
+        let stamp = inc::now();
+        c.execute("UPDATE cycle SET synced=?", [&stamp])?;
+        state().synced = stamp;
     }
     Ok(())
 }
@@ -935,6 +1160,10 @@ fn move_roundtrip() -> Result<()> {
     let ids = format!("{}-{}", identity(&aa)?, identity(&bb)?);
     fs::write(a.join("z.jpg"), "match")?;
     let source = LocalSource(aa.clone(), 3);
+    c.execute(
+        "UPDATE files SET modified=? WHERE id=1",
+        [a.join("z.jpg").metadata()?.last_write_time()],
+    )?;
     let result = move_one(&mut c, 1, &source, "z.jpg", &bb, 0, &ids)?;
     c.execute("UPDATE files SET status=0", [])?;
     *state() = restore(&c)?;
@@ -1052,3 +1281,5 @@ fn different_volume_move() -> Result<()> {
     println!("Different volumes: Windows error 17, verified fallback, source removed");
     Ok(())
 }
+#[cfg(test)]
+mod bench;

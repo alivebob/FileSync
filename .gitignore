@@ -7,3 +7,4 @@ local.cmd
 /qa-mass*/
 FileSync.exe
 /FileSync-Capture.exe
+/FileSync-Incremental.exe

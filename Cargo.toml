@@ -18,3 +18,6 @@ nom-exif = "2"
 [profile.release]
 opt-level=1
 strip=true
+
+[profile.release.package.filesync]
+opt-level=2

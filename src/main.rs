@@ -59,6 +59,7 @@ fn action(
             s.paused = false;
             return Ok(());
         }
+        "update" | "verify" | "deep" if !s.active && !s.phase.is_empty() => {}
         "start" | "resume" | "retry" if !s.active => {}
         _ => return Err("현재 상태에서 실행할 수 없습니다".into()),
     }
@@ -77,7 +78,12 @@ fn action(
     }
     s.active = true;
     s.message.clear();
-    s.phase = "탐색 중".into();
+    s.phase = if mode == "verify" || mode == "deep" {
+        "백업 검증 중"
+    } else {
+        "탐색 중"
+    }
+    .into();
     s.bytes = 0;
     s.rate = 0.;
     s.eta = 0.;
@@ -85,16 +91,16 @@ fn action(
         let result = run(&path, &mode);
         let saved = db(&path).and_then(|c| restore(&c));
         let mut s = STATE.lock().unwrap();
-        match result {
-            Ok(()) => s.phase = "완료".into(),
+        match saved {
+            Ok(v) => {
+                *s = v;
+                if let Err(e) = result {
+                    s.message = format!("{e:#}");
+                }
+            }
             Err(e) => {
-                if let Ok(v) = saved {
-                    *s = v
-                }
-                s.message = format!("{e:#}");
-                if !s.src.is_empty() && s.phase != "완료" {
-                    s.phase = "중지됨".into()
-                }
+                s.message = format!("기록 읽기 실패 · {e:#}");
+                s.phase = "중지됨".into();
             }
         }
         s.active = false;
@@ -105,7 +111,11 @@ fn action(
     Ok(())
 }
 #[tauri::command]
-async fn errors(export: bool, offset: u64) -> Result<Vec<(String, String)>, String> {
+async fn errors(
+    export: bool,
+    offset: u64,
+    verification: bool,
+) -> Result<Vec<(String, String)>, String> {
     let path = projects::file(*projects::CURRENT.lock().unwrap());
     let target = if export {
         let Some(f) = rfd::AsyncFileDialog::new()
@@ -121,7 +131,7 @@ async fn errors(export: bool, offset: u64) -> Result<Vec<(String, String)>, Stri
     };
     tauri::async_runtime::spawn_blocking(move||->anyhow::Result<_>{
  let c=db(&path)?;
- let mut q=c.prepare("SELECT job.src,files.path,error FROM files,job WHERE status=3 ORDER BY id LIMIT ? OFFSET ?")?;
+ let mut q=c.prepare(if verification{"SELECT job.src,files.path,issues.reason FROM files JOIN issues USING(id),job ORDER BY files.id LIMIT ? OFFSET ?"}else{"SELECT job.src,files.path,error FROM files,job WHERE status=3 ORDER BY id LIMIT ? OFFSET ?"})?;
  let rows=q.query_map(rusqlite::params![if export{-1}else{100},offset],|r|Ok((Path::new(&r.get::<_,String>(0)?).join(r.get::<_,String>(1)?).display().to_string(),r.get::<_,String>(2)?)))?;
  let mut list=vec![];
  if let Some(p)=target{

@@ -50,3 +50,12 @@ form input{display:block;border:1px solid #cad5e2;border-radius:9px;padding:12px
 
 select.moving{border-color:#e9a257;color:#993a0a;background:#fff6ea;opacity:1}
 @media(max-width:1030px){select{padding-inline:5px}}
+
+.syncmeta,.audit{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;color:#50647e;font-size:13px;gap:5px}
+.syncmeta{padding-bottom:10px;border-bottom:1px solid #edf1f7;margin-bottom:10px}
+.syncmeta b{color:#1f55bf}
+.audit button{padding:4px 9px;font-size:13px;color:#ad4129}
+.progress .grid{margin-block:12px}
+.actions button{padding:10px 14px}
+@media(max-width:1020px){.actions button{padding:9px;font-size:13px}}
+@media(max-height:790px){main.mx-auto{padding-block:16px}.row{padding-block:13px}.progress{padding-block:14px}}
