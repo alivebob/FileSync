@@ -76,7 +76,7 @@ extern "C" HRESULT devices(Row row,void* ctx){
         m->GetDeviceFriendlyName(id,nullptr,&len);
         std::vector<wchar_t> name(len+1,0);
         if(len)m->GetDeviceFriendlyName(id,name.data(),&len);
-        row(ctx,id,name[0]?name.data():L"MTP",1,0,0,0);
+        row(ctx,id,name[0]?name.data():L"USB",1,0,0,0);
         CoTaskMemFree(id);
     }
     return hr;
@@ -95,6 +95,23 @@ extern "C" HRESULT connect_wpd(W id,bool writable,Device** result){
     for(auto k:{WPD_OBJECT_NAME,WPD_OBJECT_ORIGINAL_FILE_NAME,WPD_OBJECT_CONTENT_TYPE,WPD_OBJECT_SIZE,WPD_OBJECT_DATE_MODIFIED,WPD_OBJECT_DATE_CREATED,WPD_FUNCTIONAL_OBJECT_CATEGORY})
         TRY(d->keys->Add(k));
     *result=d.release();
+    return S_OK;
+}
+using ProfileCallback = void (*)(void*,W,W,W,bool);
+extern "C" HRESULT device_profile(Device* d,ProfileCallback receive,void* ctx){
+    ComPtr<IPortableDeviceKeyCollection> keys;
+    TRY(CoCreateInstance(CLSID_PortableDeviceKeyCollection,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&keys)));
+    for(auto k:{WPD_DEVICE_MANUFACTURER,WPD_DEVICE_MODEL,WPD_DEVICE_PROTOCOL,WPD_DEVICE_TYPE})
+        TRY(keys->Add(k));
+    ComPtr<IPortableDeviceValues> p;
+    TRY(d->props->GetValues(WPD_DEVICE_OBJECT_ID,keys.Get(),&p));
+    Text maker,model,protocol;
+    DWORD type=0;
+    p->GetStringValue(WPD_DEVICE_MANUFACTURER,&maker.p);
+    p->GetStringValue(WPD_DEVICE_MODEL,&model.p);
+    p->GetStringValue(WPD_DEVICE_PROTOCOL,&protocol.p);
+    p->GetUnsignedIntegerValue(WPD_DEVICE_TYPE,&type);
+    receive(ctx,maker.p,model.p,protocol.p,type==WPD_DEVICE_TYPE_PHONE);
     return S_OK;
 }
 extern "C" void disconnect_wpd(Device* d){delete d;}

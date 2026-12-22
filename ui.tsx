@@ -1,25 +1,36 @@
 import React,{useState,useEffect} from 'react'
 import {createRoot} from 'react-dom/client'
-import {ArrowRightLeft,FolderOpen,FolderInput,CalendarDays,Play,Pause,Square,RotateCw,RefreshCw,ShieldCheck,Download,Check,Plus,Pencil,Trash2,ChevronRight,AlertCircle,CheckCircle2,ArrowDown,HardDrive,X} from 'lucide-react'
+import {Smartphone,ArrowRightLeft,FolderOpen,FolderInput,CalendarDays,Play,Pause,Square,RotateCw,RefreshCw,ShieldCheck,Download,Check,Plus,Pencil,Trash2,ChevronRight,AlertCircle,CheckCircle2,ArrowDown,HardDrive,X} from 'lucide-react'
 import './style.css'
 const call=(cmd:string,data={})=>(window as any).__TAURI__.core.invoke(cmd,data)
 const fmt=(n:number)=>n?.toLocaleString('ko-KR')??'—'
 const mobile=(s?:string)=>!!s?.startsWith('mtp://')
 const readable=(s:string)=>mobile(s)?s.split('/').slice(3).join('  /  '):s
-function DeviceFolders({folder,onClose,onSelect}:{folder:string,onClose:()=>void,onSelect:(path:string)=>void}){
- const [path,open]=useState(folder),[items,set]=useState<string[][]|null>(null),[error,warn]=useState(''),[retry,refresh]=useState(0)
+type PhoneInfo={platform:string,protocol:string,readonly:boolean}
+type PhoneItem=[string,string,PhoneInfo|null]
+const phoneLabel=(p?:PhoneInfo)=>p?p.platform+' · '+p.protocol:'휴대폰'
+const apple=(p?:PhoneInfo)=>p?.platform==='iPhone'||p?.platform==='iPad'
+const phoneKey=(p?:string)=>p?.split('/')[2]||''
+function DeviceFolders({folder,target,initial,onClose,onSelect}:{folder:string,target:boolean,initial?:PhoneInfo,onClose:()=>void,onSelect:(path:string,info?:PhoneInfo)=>void}){
+ const [path,open]=useState(folder),[items,set]=useState<PhoneItem[]|null>(null),[error,warn]=useState(''),[retry,refresh]=useState(0)
+ const [info,identify]=useState(initial)
+ function enter(p:string,profile?:PhoneInfo|null){
+   if(profile)identify(profile)
+   if(!p)identify(undefined)
+   set(null);warn('');open(p)
+ }
  useEffect(()=>{
  let stale=false
  set(null);warn('')
- call('browse_mtp',{folder:path}).then((v:string[][])=>{if(!stale)set(v)}).catch((e:any)=>{if(!stale)warn(String(e))})
+ call('browse_mtp',{folder:path}).then((v:PhoneItem[])=>{if(!stale)set(v)}).catch((e:any)=>{if(!stale)warn(String(e))})
  return()=>{stale=true}
  },[path,retry])
- return <div className="overlay"><section className="p-6 w-full max-w-lg" role="dialog" aria-label="MTP 폴더 선택">
- <header className="flex items-center justify-between"><h2 className="text-lg font-bold">휴대용 장치 · MTP</h2><button aria-label="닫기" onClick={onClose}><X/></button></header>
- <p className="text-sm text-slate-500 my-3">휴대폰 잠금을 풀고 USB 연결을 파일 전송으로 설정하세요.</p>
- <div className="flex gap-2 items-center">{path&&<button onClick={()=>open(path.split('/').length>4?path.slice(0,path.lastIndexOf('/')):'')}>상위</button>}<b className="truncate flex-1" title={readable(path)}>{readable(path)||'연결된 장치'}</b><button aria-label="새로 고침" onClick={()=>refresh(retry+1)}><RefreshCw/></button></div>
- <div className="my-4 overflow-y-auto h-56 border-y border-slate-200 py-2">{error?<p className="text-red-700">{error}</p>:!items?'확인 중…':!items.length?path?'하위 폴더가 없습니다.':'연결된 장치가 없습니다.':items.map(([name,p])=><button className="w-full mb-1" key={p} onClick={()=>open(p)}><FolderOpen/><span className="flex-1 truncate text-left">{name}</span><ChevronRight/></button>)}</div>
- <div className="flex justify-end gap-2"><button onClick={onClose}>취소</button><button className="primary" disabled={!items||!!error||path.split('/').length<5} onClick={()=>onSelect(path)}>이 폴더 선택</button></div>
+ return <div className="overlay"><section className="p-6 w-full max-w-lg" role="dialog" aria-label="휴대폰 폴더 선택">
+ <header className="flex items-center justify-between"><h2 className="text-lg font-bold">{target?'타겟':'소스'} · {phoneLabel(info)}</h2><button aria-label="닫기" onClick={onClose}><X/></button></header>
+ <p className="text-sm text-slate-500 my-3">{apple(info)?'잠금을 풀고 이 컴퓨터를 신뢰하세요. iCloud 사진은 기기에 원본을 다운로드하세요.':target?'쓰기 가능한 휴대폰만 선택할 수 있습니다. iPhone은 백업 소스로만 사용할 수 있습니다.':'잠금을 풀고 Android는 파일 전송, iPhone은 이 컴퓨터를 신뢰하도록 설정하세요.'}</p>
+ <div className="flex gap-2 items-center">{path&&<button onClick={()=>enter(path.split('/').length>4?path.slice(0,path.lastIndexOf('/')):'')}>상위</button>}<b className="truncate flex-1" title={readable(path)}>{readable(path)||'연결된 장치'}</b><button aria-label="새로 고침" onClick={()=>refresh(retry+1)}><RefreshCw/></button></div>
+ <div className="my-4 overflow-y-auto h-56 border-y border-slate-200 py-2">{error?<p className="text-red-700">{error}</p>:!items?'확인 중…':!items.length?path?(path.split('/').length===4?'저장소를 찾을 수 없습니다. 연결과 접근 권한을 확인하세요.':'하위 폴더가 없습니다.'):'연결된 휴대폰이 없습니다.':items.map(([name,p,profile])=><button className="w-full mb-1" key={p} disabled={target&&!!profile?.readonly} onClick={()=>enter(p,profile)}>{profile?<Smartphone/>:<FolderOpen/>}<span className="flex-1 truncate text-left">{name}</span>{profile&&<small>{phoneLabel(profile)}{profile.readonly?' · 소스 전용':''}</small>}<ChevronRight/></button>)}</div>
+ <div className="flex justify-end gap-2"><button onClick={onClose}>취소</button><button className="primary" disabled={!items||!!error||path.split('/').length<5||(target&&!!info?.readonly)} onClick={()=>onSelect(path,info)}>이 폴더 선택</button></div>
  </section></div>
 }
 function Workspace(){
@@ -55,7 +66,7 @@ function Workspace(){
  <FolderOpen/><div className="min-w-0 flex-1"><div className="truncate">{item.name}</div><small>{v.moving?'이동 · ':''}{label}{v.total?' · '+(100*n/v.total).toFixed(1)+'%':''}{v.errors?' · 오류 '+v.errors:''}</small></div></button>
  <button className="remove" title={item.name+' 제거'} aria-label={item.name+' 제거'} onClick={()=>modal('remove',item)}><Trash2/></button>
  </div>})}</nav>
- <small className="flex items-center gap-2 mt-auto pt-4"><HardDrive size={16}/> 로컬 · MTP 백업</small>
+ <small className="flex items-center gap-2 mt-auto pt-4"><HardDrive size={16}/> 로컬 · 휴대폰 백업</small>
  </aside>
  <div className="content">
  {error&&!dialog&&<p role="alert" className="text-red-600 p-3">{error}</p>}
@@ -85,6 +96,12 @@ function Job({id,s,set,initial,title}:any){
  }
  const d=draft??s, busy=s.active, config=!!draft||!s.phase, done=(d.copied||0)+(d.skipped||0)+(d.errors||0),pct=d.total?100*done/d.total:d.phase==='완료'?100:0
  const [device,setDevice]=useState<any>(null)
+ const [phones,setPhones]=useState<Record<string,PhoneInfo>>({})
+ const remember=(p:string,profile:PhoneInfo)=>setPhones(old=>({...old,[phoneKey(p)]:profile}))
+ useEffect(()=>{
+ if(busy)return
+ for(const path of [d.src,d.dst])if(mobile(path)&&!phones[phoneKey(path)])call('phone_info',{folder:path}).then((v:PhoneInfo)=>remember(path,v)).catch(()=>{})
+ },[d.src,d.dst,busy])
  const mtp=mobile(d.src)||mobile(d.dst)
  const kinds=d.kinds??3
  const [bins,cache]=useState<number[]|null>(null)
@@ -104,13 +121,18 @@ function Job({id,s,set,initial,title}:any){
  warn('')
  save({...d,kinds:mask,total:d.src?(bins?selectedCount(bins,mask):null):0})
  }
- const choose=async(k:string,chosen?:string)=>{
+ const choose=async(k:string,chosen?:string,profile?:PhoneInfo)=>{
  let p=chosen
  try{p=p||await call('pick')}catch(e){warn(String(e));return}
  if(!p)return
- if(mobile(p)&&p.split('/').length<5){setDevice({k,path:p});return}
+ if(mobile(p)){
+ try{profile=profile??await call('phone_info',{folder:p}) as PhoneInfo}catch(e){warn(String(e));return}
+ remember(p,profile)
+ if(k==='dst'&&profile.readonly){setDevice(null);warn(phoneLabel(profile)+' 장치는 소스 전용입니다. PC 폴더를 타겟으로 선택하세요.');return}
+ if(p.split('/').length<5){setDevice({k,path:p,profile});return}
+ }
  setDevice(null)
- warn(mobile(p)&&d.moving?'MTP 장치를 선택해 복사 방식으로 전환했습니다.':'')
+ warn(mobile(p)&&d.moving?'휴대폰을 선택해 복사 방식으로 전환했습니다.':'')
  if(mobile(p)&&d.moving)await save({...latest.current??d,moving:false})
  if(k==='src'){
  if(d.src===p&&bins){save({...latest.current??d,total:selectedCount(bins,kinds)});return}
@@ -134,13 +156,13 @@ function Job({id,s,set,initial,title}:any){
  const eta=Math.round(d.eta||0)
  return <main className="mx-auto max-w-5xl px-8 py-6">
  {title}
- {device&&<DeviceFolders folder={device.path} onClose={()=>setDevice(null)} onSelect={p=>choose(device.k,p)}/>}
+ {device&&<DeviceFolders target={device.k==='dst'} initial={device.profile} folder={device.path} onClose={()=>setDevice(null)} onSelect={(p,profile)=>choose(device.k,p,profile)}/>}
  <section>
  {['src','dst'].map((k,i)=> <div key={k} className="row">
  <span className="folder">{i?<FolderInput/>:<FolderOpen/>}</span>
- <div className="min-w-0 flex-1"><small>{i?'타겟 폴더':'소스 폴더 · 백업 대상'}{mobile(d[k])&&<b className="ml-2 text-blue-600">MTP</b>}</small><div className={'truncate font-semibold '+(!d[k]?'text-slate-400':'')} title={readable(d[k])}>{readable(d[k])||(i?'저장할 폴더를 선택하세요':'복사할 폴더를 선택하세요')}</div></div>
+ <div className="min-w-0 flex-1"><small>{i?'타겟 폴더':'소스 폴더 · 백업 대상'}{mobile(d[k])&&<b className="ml-2 text-blue-600">{phoneLabel(phones[phoneKey(d[k])])}</b>}</small><div className={'truncate font-semibold '+(!d[k]?'text-slate-400':'')} title={readable(d[k])}>{readable(d[k])||(i?'저장할 폴더를 선택하세요':'복사할 폴더를 선택하세요')}</div></div>
  <strong title={i?'마지막 집계 기준 · 백업 검증 시 갱신':'선택한 종류 기준'}>{!i&&!config?fmt(d.seen??d.total)+'개':d[k]?(d[i?'target':'total']==null?'탐색 중':fmt(d[i?'target':'total'])+'개'):'—'}</strong>
- <button disabled={!config} onClick={()=>choose(k)}>폴더 선택</button>{config&&<button title="연결된 휴대용 장치 탐색" onClick={()=>setDevice({k,path:''})}>MTP</button>}</div>)}
+ <button disabled={!config} onClick={()=>choose(k)}>폴더 선택</button>{config&&<button title="연결된 휴대폰 탐색" onClick={()=>setDevice({k,path:''})}><Smartphone/>휴대폰</button>}</div>)}
  <div className="filters" role="group" aria-label="백업 파일 종류">
  <span>파일 종류</span>
  {kindsList.map((label,i)=>{
@@ -150,10 +172,10 @@ function Job({id,s,set,initial,title}:any){
  {config?<button className="all" onClick={()=>toggle(kinds===63?3:63)}>{kinds===63?'기본값':'전체 선택'}</button>:null}
  </div>
  {config&&d.src&&bins&&d.total===0&&<p className="px-5 pb-2 text-amber-700">선택한 종류에 해당하는 파일이 없습니다.</p>}
- {mtp&&config&&<small className="px-5 block pb-2">MTP 장치 사용 중 · 원본을 유지하는 복사만 지원합니다.</small>}
+ {mtp&&config&&<small className="px-5 block pb-2">{apple(phones[phoneKey(d.src)])?'Live Photo는 이미지와 영상을 모두 선택하세요. iCloud 사진은 기기에 원본이 필요합니다.':'휴대폰은 원본을 유지하는 복사만 지원합니다.'}</small>}
  <div className="flex items-center gap-3 bg-slate-50 px-5 py-3"><CalendarDays size={17}/> 분류 기준
  <select disabled={!config} value={d.created??2} onChange={e=>save({...d,created:Number(e.target.value)})}><option value="2">촬영일 우선</option><option value="0">수정일</option><option value="1">생성일</option></select>
- <label className="flex items-center gap-2">작업 방식<select title={mtp?'MTP는 복사만 지원합니다':''} className={d.moving?'moving':''} disabled={!config||mtp} value={d.moving?'move':'copy'} onChange={e=>save({...d,moving:e.target.value==='move'})}><option value="copy">복사</option><option disabled={mtp} value="move">이동</option></select></label>
+ <label className="flex items-center gap-2">작업 방식<select title={mtp?'휴대폰은 복사만 지원합니다':''} className={d.moving?'moving':''} disabled={!config||mtp} value={d.moving?'move':'copy'} onChange={e=>save({...d,moving:e.target.value==='move'})}><option value="copy">복사</option><option disabled={mtp} value="move">이동</option></select></label>
  <small className="ml-auto">저장 형식　 <b>YYYY　/　MM　/　파일명</b></small></div>
  </section>
  <section className="mt-4 p-5 progress">
@@ -164,7 +186,7 @@ function Job({id,s,set,initial,title}:any){
  <div className="bg-slate-100 rounded-full my-4 overflow-hidden"><div className="h-3 rounded-full bg-blue-600 transition-all" style={{width:pct+'%'}}/></div>
  <div className="grid grid-cols-4 my-5">{stats.map(([label,n,color])=><div className="stat" key={label}><small>{label}</small><div style={{color}}>{fmt(n||0)}</div></div>)}</div>
  <div className="flex items-center gap-4 border-t border-slate-100 pt-4">
- <small className="truncate flex-1" title={d.file}>{d.file||(mtp?'MTP · 복사 전용 · 원본 유지':d.moving?'이동 · 같은 볼륨은 직접 이동':'하위 폴더 포함 · 원본 유지')}</small>
+ <small className="truncate flex-1" title={d.file}>{d.file||(mtp?'휴대폰 · 복사 전용 · 원본 유지':d.moving?'이동 · 같은 볼륨은 직접 이동':'하위 폴더 포함 · 원본 유지')}</small>
  <small>{busy&&s.rate?(d.moving?s.rate:s.rate/1048576).toFixed(1):'—'} {d.moving?'파일/초':'MB/s'}　　 남은 시간　{busy&&eta?Math.floor(eta/3600)+'시간 '+Math.floor(eta%3600/60)+'분 '+eta%60+'초':'—'}</small></div>
  </section>
  <div role="status" className="mt-3 text-sm text-red-600 break-all">{notice||d.message}</div>

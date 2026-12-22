@@ -30,7 +30,15 @@ async fn pick(window: tauri::Window) -> Result<Option<String>, String> {
     .map_err(msg)?
 }
 #[tauri::command]
-async fn browse_mtp(folder: String) -> Result<Vec<(String, String)>, String> {
+async fn phone_info(folder: String) -> Result<mtp::phone::Profile, String> {
+    tauri::async_runtime::spawn_blocking(move || mtp::phone::describe(&folder).map_err(msg))
+        .await
+        .map_err(msg)?
+}
+#[tauri::command]
+async fn browse_mtp(
+    folder: String,
+) -> Result<Vec<(String, String, Option<mtp::phone::Profile>)>, String> {
     tauri::async_runtime::spawn_blocking(move || mtp::browse(&folder).map_err(msg))
         .await
         .map_err(msg)?
@@ -80,7 +88,7 @@ fn action(
         _ => return Err("현재 상태에서 실행할 수 없습니다".into()),
     }
     if mode == "start" && moving && (mtp::is(&src) || mtp::is(&dst)) {
-        return Err("MTP는 복사만 지원합니다".into());
+        return Err("휴대폰은 복사만 지원합니다".into());
     }
     if mode == "start" {
         if !(1..=filter::ALL).contains(&kinds) {
@@ -204,6 +212,7 @@ fn main() {
             snapshot,
             pick,
             browse_mtp,
+            phone_info,
             inspect,
             action,
             errors

@@ -12,6 +12,7 @@ extern "C" {
     fn pick_path(hwnd: Ptr, row: Row, c: Ptr) -> i32;
     fn devices(row: Row, c: Ptr) -> i32;
     fn connect_wpd(id: W, write: bool, d: *mut Ptr) -> i32;
+    fn device_profile(d: Ptr, receive: extern "C" fn(Ptr, W, W, W, bool), ctx: Ptr) -> i32;
     fn disconnect_wpd(d: Ptr);
     fn children(d: Ptr, p: W, row: Row, c: Ptr) -> i32;
     fn download_wpd(d: Ptr, id: W, file: Ptr, tick: Tick, c: Ptr) -> i32;
@@ -35,7 +36,7 @@ unsafe fn string(p: W) -> String {
 pub struct DeviceError(i32);
 impl std::fmt::Display for DeviceError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f,"장치 또는 폴더 접근 실패 (0x{:08X}) · 잠금 해제, USB 파일 전송 모드와 연결을 확인하세요",self.0)
+        write!(f,"장치 또는 폴더 접근 실패 (0x{:08X}) · 잠금을 풀고 Android 파일 전송 또는 iPhone의 이 컴퓨터 신뢰를 확인하세요",self.0)
     }
 }
 impl std::error::Error for DeviceError {}
@@ -110,7 +111,34 @@ pub fn pick(hwnd: usize) -> Result<Vec<Entry>> {
     ok(unsafe { pick_path(hwnd as Ptr, push, r.ptr()) })?;
     Ok(r.items)
 }
+#[derive(Default)]
+pub struct Properties {
+    pub maker: String,
+    pub model: String,
+    pub protocol: String,
+    pub phone: bool,
+}
+extern "C" fn receive_profile(c: Ptr, maker: W, model: W, protocol: W, phone: bool) {
+    unsafe {
+        *(c as *mut Properties) = Properties {
+            maker: string(maker),
+            model: string(model),
+            protocol: string(protocol),
+            phone,
+        };
+    }
+}
 pub struct Device(Ptr);
+impl Device {
+    pub fn properties(&self) -> Properties {
+        let mut info = Properties::default();
+        // Drivers may omit individual properties. Fall back to USB identifiers.
+        unsafe {
+            device_profile(self.0, receive_profile, &mut info as *mut _ as Ptr);
+        }
+        info
+    }
+}
 impl Drop for Device {
     fn drop(&mut self) {
         unsafe { disconnect_wpd(self.0) }

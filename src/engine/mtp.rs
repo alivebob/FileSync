@@ -1,3 +1,5 @@
+#[path = "phone.rs"]
+pub mod phone;
 use super::wpd::{self, Com, Device, Entry};
 use super::*;
 use std::{
@@ -48,7 +50,7 @@ fn valid(s: &str) -> Result<()> {
 fn parse(path: &str) -> Result<(&str, Vec<&str>)> {
     let mut parts = path
         .strip_prefix("mtp://")
-        .context("MTP 주소 오류")?
+        .context("휴대폰 주소 오류")?
         .split('/');
     let key = parts.next().context("장치 ID 누락")?;
     ensure!(
@@ -78,7 +80,9 @@ fn shell(items: &[Entry], devices: &[Entry]) -> Result<String> {
             }
         }
     }
-    anyhow::bail!("이 위치는 일반 폴더 또는 연결된 MTP 장치가 아닙니다. 휴대폰은 MTP 버튼에서도 선택할 수 있습니다.")
+    anyhow::bail!(
+        "이 위치는 일반 폴더 또는 연결된 휴대용 장치가 아닙니다. 휴대폰 버튼에서 다시 선택하세요."
+    )
 }
 pub fn pick(hwnd: usize) -> Result<Option<String>> {
     let items = wpd::pick(hwnd)?;
@@ -91,12 +95,12 @@ pub fn pick(hwnd: usize) -> Result<Option<String>> {
     let _com = Com::init(false)?;
     Ok(Some(shell(&items, &wpd::list()?)?))
 }
-pub fn browse(path: &str) -> Result<Vec<(String, String)>> {
+pub fn browse(path: &str) -> Result<Vec<(String, String, Option<phone::Profile>)>> {
     let _com = Com::init(false)?;
     if path.is_empty() {
         return Ok(wpd::list()?
             .iter()
-            .map(|d| (d.name.clone(), uri(d)))
+            .map(|d| (d.name.clone(), uri(d), Some(phone::detect(d, None))))
             .collect());
     }
     let remote = Remote::open(path, false, false)?;
@@ -104,10 +108,10 @@ pub fn browse(path: &str) -> Result<Vec<(String, String)>> {
     for f in remote.device.read(&remote.root, false)? {
         if f.folder {
             valid(&f.name)?;
-            result.push((f.name.clone(), format!("{path}/{}", f.name)))
+            result.push((f.name.clone(), format!("{path}/{}", f.name), None))
         }
     }
-    result.sort();
+    result.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(result)
 }
 pub fn inspect(path: &str) -> Result<[u64; 6]> {
@@ -122,6 +126,7 @@ pub fn inspect(path: &str) -> Result<[u64; 6]> {
 }
 
 struct Remote {
+    apple: bool,
     device: Box<dyn wpd::Transport>,
     root: String,
     // Only keep the two parent folders and most recent directory index.
@@ -141,13 +146,18 @@ fn index(rows: Vec<Entry>) -> Result<HashMap<String, Entry>> {
 }
 impl Remote {
     fn open(path: &str, write: bool, control: bool) -> Result<Self> {
-        let (key, parts) = parse(path)?;
-        let id = wpd::list()?
-            .into_iter()
-            .find(|d| device_key(&d.id) == key)
-            .context("저장된 MTP 장치가 없습니다. 휴대폰 잠금을 풀고 USB 파일 전송을 선택하세요.")?
-            .id;
-        let device: Box<dyn wpd::Transport> = Box::new(Device::open(&id, write)?);
+        let (_, parts) = parse(path)?;
+        let entry = phone::lookup(path)?;
+        let reader = Device::open(&entry.id, false)?;
+        let profile = phone::detect(&entry, Some(&reader));
+        let apple = matches!(profile.platform, "iPhone" | "iPad");
+        let device: Box<dyn wpd::Transport> = if write {
+            profile.require_target()?;
+            drop(reader);
+            Box::new(Device::open(&entry.id, true)?)
+        } else {
+            Box::new(reader)
+        };
         let mut root = "DEVICE".to_string();
         for name in parts {
             let entries = index(
@@ -160,11 +170,12 @@ impl Remote {
             root = entries
                 .get(&name.to_lowercase())
                 .filter(|d| d.folder)
-                .with_context(|| format!("MTP 폴더를 찾지 못했습니다 · {name}"))?
+                .with_context(|| format!("휴대폰 폴더를 찾지 못했습니다 · {name}"))?
                 .id
                 .clone();
         }
         Ok(Self {
+            apple,
             device,
             root,
             cache: Default::default(),
@@ -180,7 +191,7 @@ impl Remote {
             if id == "DEVICE" {
                 ensure!(
                     !entries.is_empty(),
-                    "휴대폰 잠금을 해제하고 파일 전송 모드를 선택하세요"
+                    "휴대폰 잠금을 풀고 파일 전송 또는 이 컴퓨터 신뢰를 선택하세요"
                 );
             }
             for e in entries {
@@ -256,7 +267,13 @@ impl Remote {
         let mut tmp = tempfile::Builder::new()
             .suffix(&format!(".{suffix}"))
             .tempfile()?;
-        self.device.download(&e.id, tmp.as_file())?;
+        let result = self.device.download(&e.id, tmp.as_file());
+        if self.apple {
+            result.context("iPhone에서 원본을 읽지 못했습니다. 잠금 및 신뢰 설정을 확인하고 iCloud 사진 사용 시 원본을 기기에 다운로드하세요.")?;
+            ensure!(tmp.as_file().metadata()?.len()==e.size,"iPhone 전송 크기가 다릅니다. 기기에 원본을 다운로드하고 사진 전송 설정에서 원본 유지를 선택하세요.");
+        } else {
+            result?;
+        }
         ensure!(
             tmp.as_file().metadata()?.len() == e.size,
             "장치 파일 크기 불일치"
@@ -289,7 +306,10 @@ impl Source for Phone<'_> {
         })
     }
     fn open(&self, key: &str) -> Result<Media> {
-        let e = self.0.find(key)?.context("MTP 원본을 찾을 수 없습니다")?;
+        let e = self
+            .0
+            .find(key)?
+            .context("휴대폰 원본을 찾을 수 없습니다")?;
         let tmp = self.0.download(&e)?;
         if self.2 == 2 {
             *self.0.capture.borrow_mut() = crate::capture::captured(tmp.path());
@@ -365,7 +385,7 @@ fn upload(dst: &Remote, source: &dyn Source, key: &str, date: u8) -> TransferRes
         }
         let e = dst.create(&parent, &candidate, Some(&spool), media.size)?;
         drop(spool);
-        ensure!(dst.digest(&e)? == digest, "MTP 복사본 내용 검증 실패");
+        ensure!(dst.digest(&e)? == digest, "휴대폰 복사본 내용 검증 실패");
         state().bytes += media.size;
         return Ok((1, label, digest.to_string()));
     }
@@ -416,12 +436,12 @@ fn endpoint(path: &str, db: &Path, write: bool) -> Result<(Option<Remote>, PathB
 }
 impl Route {
     pub fn open(v: &View, path: &Path, mode: &str) -> Result<Self> {
-        ensure!(!v.moving, "MTP는 복사만 지원합니다");
+        ensure!(!v.moving, "휴대폰은 복사만 지원합니다");
         let com = Com::init(false)?;
         if is(&v.src) && is(&v.dst) {
             let (a, _) = parse(&v.src)?;
             let (b, _) = parse(&v.dst)?;
-            ensure!(a != b, "동일 MTP 장치 내부 복사는 지원하지 않습니다");
+            ensure!(a != b, "동일 휴대폰 장치 내부 복사는 지원하지 않습니다");
         }
         let (src, a, x) = endpoint(&v.src, path, false)?;
         let (dst, b, y) = endpoint(&v.dst, path, matches!(mode, "start" | "resume" | "retry"))?;
@@ -470,7 +490,9 @@ impl Route {
     pub fn transfer(&self, v: &View, file: &PendingFile) -> TransferResult {
         let source = self.source(v);
         if let Some(r) = &self.src {
-            let e = r.find(&file.key)?.context("MTP 원본을 찾을 수 없습니다")?;
+            let e = r
+                .find(&file.key)?
+                .context("휴대폰 원본을 찾을 수 없습니다")?;
             ensure!(
                 e.size == file.size && file.modified == Some(e.stamp),
                 "소스가 변경되었습니다. 소스 업데이트 후 진행하세요"
@@ -563,6 +585,7 @@ mod tests {
     }
     fn simulated(root: &Path) -> Remote {
         Remote {
+            apple: false,
             device: Box::new(Sim(root.into())),
             root: root.display().to_string(),
             cache: Default::default(),
@@ -599,6 +622,75 @@ mod tests {
         assert!(valid("COM1.jpg").is_err());
         assert!(valid("D:foo").is_err());
         assert!(index(vec![d.clone(), d]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a connected and unlocked USB phone"]
+    fn connected_phone_storage() -> Result<()> {
+        let list = browse("")?;
+        ensure!(!list.is_empty(), "no devices");
+        for (_, path, profile) in list {
+            let info = profile.unwrap();
+            println!("phone={info:?}");
+            let restored = phone::describe(&path)?;
+            assert_eq!(info.platform, restored.platform);
+            let storage = browse(&path)?;
+            println!("storage roots: {}", storage.len());
+            ensure!(!storage.is_empty(), "no accessible storage");
+        }
+        Ok(())
+    }
+    #[test]
+    fn iphone_live_photo_and_incremental_scan() -> Result<()> {
+        let _guard = crate::TEST_LOCK.lock().unwrap();
+        *state() = View::default();
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("phone");
+        let album = src.join("DCIM/100APPLE");
+        let dst = tmp.path().join("backup");
+        fs::create_dir_all(&album)?;
+        fs::create_dir(&dst)?;
+        for name in [
+            "IMG_0100.HEIC",
+            "IMG_0100.MOV",
+            "IMG_0101.JPG",
+            "IMG_0102.MP4",
+            "ignore.txt",
+        ] {
+            fs::write(album.join(name), name)?;
+        }
+        let mut remote = simulated(&src);
+        remote.apple = true;
+        let source = Phone(&remote, crate::filter::MEDIA, 2);
+        let mut c = db(&tmp.path().join("test.sqlite"))?;
+        let v = View {
+            src: "mtp://fixture".into(),
+            dst: dst.display().to_string(),
+            kinds: 3,
+            ..Default::default()
+        };
+        inc::refresh(&mut c, &source, &v, true)?;
+        assert_eq!(state().added, 4);
+        let target = dst.canonicalize()?;
+        for f in pending(&c, false)? {
+            let (_, out, _) = copy_planned(plan_file(&source, &f.key, &target, 2)?)?;
+            assert_eq!(fs::read(&out)?, fs::read(src.join(&f.key))?);
+            c.execute(
+                "UPDATE files SET status=1,out=? WHERE id=?",
+                params![out, f.id],
+            )?;
+        }
+        assert_eq!(count(&target, false)?, 4);
+        inc::refresh(&mut c, &source, &v, false)?;
+        assert_eq!(state().total, 0);
+        fs::write(album.join("IMG_0103.HEIC"), "new")?;
+        inc::refresh(&mut c, &source, &v, false)?;
+        assert_eq!(state().added, 1);
+        fs::remove_file(album.join("IMG_0100.MOV"))?;
+        let error = source.open(r"DCIM\100APPLE\IMG_0100.MOV").err().unwrap();
+        assert!(error.to_string().contains("iCloud"));
+        *state() = View::default();
         Ok(())
     }
     #[test]

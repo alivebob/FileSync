@@ -8,3 +8,4 @@ local.cmd
 FileSync.exe
 /FileSync-Capture.exe
 /FileSync-Incremental.exe
+/FileSync-Phone.exe
