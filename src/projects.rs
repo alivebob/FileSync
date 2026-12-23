@@ -228,7 +228,7 @@ fn project_lifecycle() -> Result<()> {
     std::fs::create_dir(&src)?;
     std::fs::create_dir(&dst)?;
     for i in 0..100 {
-        std::fs::write(src.join(i.to_string()), [7; 8192])?;
+        std::fs::write(src.join(i.to_string()), [7; 16384])?;
     }
     DB.set(root.to_owned()).unwrap();
     let a = src.display().to_string();

@@ -270,6 +270,14 @@ fn media_date(
     }
     .unwrap_or_else(|| fallback.date_naive()))
 }
+#[derive(Debug)]
+struct BelowLimit;
+impl std::fmt::Display for BelowLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("10KB 이하 파일 제외")
+    }
+}
+impl std::error::Error for BelowLimit {}
 fn plan_file(
     source: &dyn Source,
     key: &str,
@@ -277,6 +285,9 @@ fn plan_file(
     created: u8,
 ) -> Result<(Media, PathBuf, Option<String>)> {
     let media = source.open(key)?;
+    if crate::filter::excluded_size(media.size) {
+        return Err(BelowLimit.into());
+    }
     let date = media_date(source, key, &media, created)?;
     let (out, duplicate) = destination(key, dst, date, media.size, || {
         hash(source.open(key)?.reader)
@@ -1032,6 +1043,15 @@ fn run_connected(
             for (id, result) in results {
                 let (status, out, digest, error) = match result {
                     Ok((k, p, h)) => (k, p, h, String::new()),
+                    Err(e) if e.is::<BelowLimit>() => {
+                        c.execute(
+                            "UPDATE files SET status=5,batch=-1,error=NULL WHERE id=?",
+                            [id],
+                        )?;
+                        let mut s = state();
+                        s.total = s.total.saturating_sub(1);
+                        continue;
+                    }
                     Err(e) if e.is::<mtp::recovery::Gone>() => {
                         (4, String::new(), String::new(), format!("{e:#}"))
                     }
@@ -1141,6 +1161,7 @@ fn run_connected(
 #[test]
 fn roundtrip() -> Result<()> {
     let _serial = super::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let a = root.join("source");
@@ -1193,6 +1214,7 @@ fn roundtrip() -> Result<()> {
 #[test]
 fn filtered_resume() -> Result<()> {
     let _serial = super::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let root = tempfile::tempdir()?;
     let src = root.path().join("in");
     let dst = root.path().join("out");
@@ -1252,6 +1274,7 @@ fn filtered_resume() -> Result<()> {
 #[test]
 fn move_roundtrip() -> Result<()> {
     let _serial = super::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let tmp = tempfile::tempdir()?;
     let p = tmp.path();
     let a = p.join("source");
@@ -1321,6 +1344,7 @@ fn move_roundtrip() -> Result<()> {
 #[test]
 fn native_move_and_recovery() -> Result<()> {
     let _serial = super::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let tmp = tempfile::tempdir()?;
     let a = tmp.path().join("in");
     let b = tmp.path().join("out");
@@ -1380,6 +1404,7 @@ fn native_move_and_recovery() -> Result<()> {
 #[test]
 fn different_volume_move() -> Result<()> {
     let _serial = super::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let tmp = tempfile::tempdir()?;
     let other = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
     let a = tmp.path().join("source");
@@ -1422,6 +1447,7 @@ mod bench;
 #[test]
 fn exclude_thumbnails_on_scan_update_and_resume() -> Result<()> {
     let _guard = crate::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let temp = tempfile::tempdir()?;
     let src = temp.path().join("src");
     let dst = temp.path().join("dst");
@@ -1460,6 +1486,47 @@ fn exclude_thumbnails_on_scan_update_and_resume() -> Result<()> {
     run(&path, "update")?;
     assert_eq!(state().total, 0);
     assert_eq!(count(&src, false)?, 2);
+    assert_eq!(count(&dst, false)?, 1);
+    Ok(())
+}
+
+#[test]
+fn size_boundary_and_legacy_queue() -> Result<()> {
+    let _guard = crate::TEST_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let path = tmp.path().join("db");
+    fs::create_dir_all(src.join("sub"))?;
+    fs::create_dir(&dst)?;
+    for (key, n) in [
+        ("empty", 0),
+        ("small.mp4", 10239),
+        ("sub/doc.pdf", 10240),
+        ("photo.jpg", 10241),
+    ] {
+        File::create(src.join(key))?.set_len(n)?;
+    }
+    assert_eq!(inspect_counts(&src)?.iter().sum::<u64>(), 1);
+    assert_eq!(count(&src, false)?, 4);
+    *state() = View {
+        src: src.display().to_string(),
+        dst: dst.display().to_string(),
+        kinds: 63,
+        moving: true,
+        ..Default::default()
+    };
+    run(&path, "start")?;
+    assert_eq!(count(&src, false)?, 3);
+    assert!(dst.exists() && !src.join("photo.jpg").exists());
+    db(&path)?.execute_batch("INSERT INTO files(path,size,status,batch) SELECT 'empty',0,0,batch FROM cycle; INSERT INTO files(path,size,status,batch) SELECT 'small.mp4',10239,3,batch FROM cycle;PRAGMA user_version=1;")?;
+    let saved = restore(&db(&path)?)?;
+    assert_eq!((saved.total, saved.errors), (1, 0));
+    *state() = saved;
+    run(&path, "resume")?;
+    run(&path, "update")?;
+    assert_eq!(state().total, 0);
+    assert_eq!(count(&src, false)?, 3);
     assert_eq!(count(&dst, false)?, 1);
     Ok(())
 }

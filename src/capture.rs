@@ -43,7 +43,7 @@ fn capture_folders() -> anyhow::Result<()> {
     std::fs::create_dir(&src)?;
     std::fs::create_dir(&dst)?;
     let mut jpg=b"\xff\xd8\xff\xe1\x00\x48Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x69\x87\x04\0\x01\0\0\0\x1a\0\0\0\0\0\0\0\x01\0\x03\x90\x02\0\x14\0\0\0\x2c\0\0\0\0\0\0\02018:05:12 11:22:33\0\xff\xd9".to_vec();
-    jpg.resize(1024, 0);
+    jpg.resize(16384, 0);
     std::fs::write(src.join("photo.jpg"), jpg)?;
     let mut mp4 =
         b"\0\0\0\x18ftypisom\0\0\x02\0isommp42\0\0\0\x74moov\0\0\0\x6cmvhd\0\0\0\0".to_vec();
@@ -59,9 +59,9 @@ fn capture_folders() -> anyhow::Result<()> {
     }
     mp4.resize(140, 0);
     mp4.extend(b"\0\0\0\x08mdat");
-    mp4.resize(1024, 0);
+    mp4.resize(16384, 0);
     std::fs::write(src.join("clip.mp4"), mp4)?;
-    std::fs::write(src.join("missing.jpg"), "no data")?;
+    std::fs::write(src.join("missing.jpg"), [0u8; 16384])?;
     *STATE.lock().unwrap() = View {
         src: src.display().to_string(),
         dst: dst.display().to_string(),

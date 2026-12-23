@@ -387,7 +387,7 @@ impl Remote {
                 let key = format!("{}{}", prefix, e.name);
                 if e.folder {
                     todo.push((format!("{key}\\"), e.id))
-                } else {
+                } else if !source || !crate::filter::excluded_size(e.size) {
                     f(&key, &e)?;
                 }
             }
@@ -884,6 +884,7 @@ mod tests {
     #[test]
     fn iphone_live_photo_and_incremental_scan() -> Result<()> {
         let _guard = crate::TEST_LOCK.lock().unwrap();
+        let _fixtures = crate::filter::tiny_fixtures();
         *state() = View::default();
         let tmp = tempfile::tempdir()?;
         let src = tmp.path().join("phone");
@@ -936,6 +937,7 @@ mod tests {
     #[test]
     fn skip_unsupported_phone_names() -> Result<()> {
         let _guard = crate::TEST_LOCK.lock().unwrap();
+        let _fixtures = crate::filter::tiny_fixtures();
         *state() = View::default();
         struct Mixed(Sim);
         impl wpd::Transport for Mixed {
@@ -1004,6 +1006,7 @@ mod tests {
 
     fn inbound_pipeline_preserves_both_versions_and_skips_duplicates() -> Result<()> {
         let _guard = crate::TEST_LOCK.lock().unwrap();
+        let _fixtures = crate::filter::tiny_fixtures();
         *state() = View::default();
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("phone");
@@ -1060,8 +1063,26 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn phone_size_boundary() -> Result<()> {
+        let _guard = crate::TEST_LOCK.lock().unwrap();
+        *state() = View::default();
+        let temp = tempfile::tempdir()?;
+        for n in [10239, 10240, 10241] {
+            File::create(temp.path().join(format!("{n}.jpg")))?.set_len(n)?;
+        }
+        let remote = simulated(temp.path());
+        let mut sizes = vec![];
+        Phone(&remote, 63, 0).scan(&mut |_, size, _| {
+            sizes.push(size);
+            Ok(())
+        })?;
+        assert_eq!(sizes, vec![10241]);
+        Ok(())
+    }
+    #[test]
     fn simulated_backup() -> Result<()> {
         let _guard = crate::TEST_LOCK.lock().unwrap();
+        let _fixtures = crate::filter::tiny_fixtures();
         *state() = View::default();
         let tmp = tempfile::tempdir()?;
         let src = tmp.path().join("src");

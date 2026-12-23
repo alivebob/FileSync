@@ -295,6 +295,7 @@ mod tests {
     #[test]
     fn retries_missing_and_offline() -> Result<()> {
         let _guard = crate::TEST_LOCK.lock().unwrap();
+        let _fixtures = crate::filter::tiny_fixtures();
         *state() = View::default();
         let (remote, faults) = fixture();
         let tmp = tempfile::tempdir()?;
@@ -350,6 +351,7 @@ mod tests {
     #[test]
     fn scan_reports_failed_subfolder_and_retries() -> Result<()> {
         let _guard = crate::TEST_LOCK.lock().unwrap();
+        let _fixtures = crate::filter::tiny_fixtures();
         *state() = View::default();
         let (remote, _) = fixture();
         let mut c = db(Path::new(":memory:"))?;
@@ -365,6 +367,7 @@ mod tests {
     #[test]
     fn archive_survives_phone_deletion_and_name_reuse() -> Result<()> {
         let _guard = crate::TEST_LOCK.lock().unwrap();
+        let _fixtures = crate::filter::tiny_fixtures();
         let tmp = tempfile::tempdir()?;
         let src = tmp.path().join("src");
         let dst = tmp.path().join("dst");
@@ -417,6 +420,7 @@ mod tests {
     #[test]
     fn resume_after_disconnect_and_skip_deleted_files() -> Result<()> {
         let _guard = crate::TEST_LOCK.lock().unwrap();
+        let _fixtures = crate::filter::tiny_fixtures();
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("test.sqlite");
         let dst = tmp.path().join("backup");

@@ -16,6 +16,7 @@ fn timed_run(path: &Path, mode: &str) -> Result<View> {
 #[ignore = "requires generated data in target/qa-incremental"]
 fn benchmark_incremental() -> Result<()> {
     let _serial = crate::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let root = std::env::current_dir()?.join("target/qa-incremental");
     let a = root.join("src");
     let b = root.join("dst");
@@ -60,6 +61,7 @@ fn benchmark_incremental() -> Result<()> {
 #[ignore = "performance comparison on local volume"]
 fn sample_transfers() -> Result<()> {
     let _guard = crate::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let root = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
     let a = root.path().join("in");
     fs::create_dir(&a)?;
@@ -95,6 +97,7 @@ fn sample_transfers() -> Result<()> {
 #[ignore = "run after benchmark_incremental"]
 fn benchmark_final_delta() -> Result<()> {
     let _guard = crate::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let root = std::env::current_dir()?.join("target/qa-incremental");
     let a = root.join("src");
     let b = root.join("dst");
@@ -144,6 +147,7 @@ fn benchmark_final_delta() -> Result<()> {
 #[test]
 fn recover_uncommitted_renames() -> Result<()> {
     let _guard = crate::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let root = tempfile::tempdir()?;
     let a = root.path().join("src");
     let b = root.path().join("dst");
@@ -184,6 +188,7 @@ fn recover_uncommitted_renames() -> Result<()> {
 #[ignore = "generate and directly move 100000 small files on the local volume"]
 fn benchmark_native_move() -> Result<()> {
     let _serial = crate::TEST_LOCK.lock().unwrap();
+    let _fixtures = crate::filter::tiny_fixtures();
     let root = std::env::current_dir()?.join("target/qa-native-move");
     fs::create_dir(&root)?;
     let a = root.join("src");

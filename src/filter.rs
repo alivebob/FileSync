@@ -1,3 +1,27 @@
+pub const EXCLUDED_MAX_BYTES: u64 = 10 * 1024;
+
+pub fn excluded_size(bytes: u64) -> bool {
+    #[cfg(test)]
+    if TINY_FIXTURES.get() {
+        return false;
+    }
+    bytes <= EXCLUDED_MAX_BYTES
+}
+
+// Legacy engine tests exercise byte-sized payloads, including empty files.
+#[cfg(test)]
+thread_local! {static TINY_FIXTURES:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+#[cfg(test)]
+pub fn tiny_fixtures() -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TINY_FIXTURES.set(false);
+        }
+    }
+    TINY_FIXTURES.set(true);
+    Reset
+}
 use std::path::Path;
 
 pub fn excluded_dir(name: &str) -> bool {

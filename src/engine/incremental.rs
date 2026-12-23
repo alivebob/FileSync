@@ -12,7 +12,7 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
     }
     c.execute_batch("CREATE INDEX IF NOT EXISTS batch_status ON files(batch,status,id);")?;
     // Retire pre-filter pending and failed entries, retaining completed backup history.
-    if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0 {
+    if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 2 {
         let tx = c.unchecked_transaction()?;
         let root: String = tx.query_row(
             "SELECT coalesce((SELECT src FROM job LIMIT 1),'')",
@@ -20,7 +20,7 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
             |r| r.get(0),
         )?;
         let excluded = crate::filter::excluded_source(&root);
-        let retired=tx.execute("UPDATE files SET status=5,batch=-1,error=NULL WHERE status IN (0,3) AND (? OR instr('/'||lower(replace(path,char(92),'/')), '/.thumbnails/')>0)",[excluded])?;
+        let retired=tx.execute("UPDATE files SET status=5,batch=-1,error=NULL WHERE status IN (0,3) AND (size<=? OR ? OR instr('/'||lower(replace(path,char(92),'/')), '/.thumbnails/')>0)",params![crate::filter::EXCLUDED_MAX_BYTES,excluded])?;
         if retired > 0 {
             tx.execute(
                 "UPDATE cycle SET seen=max(0,seen-?1),carry=max(0,carry-?1)",
@@ -28,7 +28,7 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
             )?;
         }
         tx.execute("DELETE FROM scan_errors WHERE instr('/'||lower(replace(path,char(92),'/'))||'/', '/.thumbnails/')>0",[])?;
-        tx.pragma_update(None, "user_version", 1)?;
+        tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
     }
     Ok(())
@@ -105,7 +105,7 @@ pub(super) fn visit(
                 continue;
             }
             visit(&p, controlled, source, f)?
-        } else if m.is_file() {
+        } else if m.is_file() && (!source || !crate::filter::excluded_size(m.len())) {
             f(&p, &m)?
         }
     }
@@ -405,6 +405,7 @@ mod tests {
     #[test]
     fn merge_repair_and_reconnect() -> Result<()> {
         let _lock = crate::TEST_LOCK.lock().unwrap();
+        let _fixtures = crate::filter::tiny_fixtures();
         let root = tempfile::tempdir()?;
         let a = root.path().join("src");
         let b = root.path().join("dst");
@@ -471,6 +472,7 @@ mod tests {
     #[test]
     fn reused_path_after_move() -> Result<()> {
         let _lock = crate::TEST_LOCK.lock().unwrap();
+        let _fixtures = crate::filter::tiny_fixtures();
         let root = tempfile::tempdir()?;
         let a = root.path().join("src");
         let b = root.path().join("dst");
