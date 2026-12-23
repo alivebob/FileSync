@@ -1,7 +1,7 @@
 use super::*;
 use rusqlite::OptionalExtension;
 pub(super) fn schema(c: &Connection) -> Result<()> {
-    c.execute_batch("CREATE TABLE IF NOT EXISTS interrupted(slot INTEGER PRIMARY KEY); CREATE TABLE IF NOT EXISTS cycle(slot INTEGER PRIMARY KEY, batch INTEGER,seen INTEGER,added INTEGER,changed INTEGER,carry INTEGER,updated TEXT, synced TEXT);
+    c.execute_batch("CREATE TABLE IF NOT EXISTS versions(file_id INTEGER,digest BLOB,out TEXT,size INTEGER,UNIQUE(file_id,digest));CREATE TABLE IF NOT EXISTS scan_errors(path TEXT,reason TEXT); CREATE TABLE IF NOT EXISTS interrupted(slot INTEGER PRIMARY KEY); CREATE TABLE IF NOT EXISTS cycle(slot INTEGER PRIMARY KEY, batch INTEGER,seen INTEGER,added INTEGER,changed INTEGER,carry INTEGER,updated TEXT, synced TEXT);
  CREATE TABLE IF NOT EXISTS issues(id INTEGER PRIMARY KEY,reason TEXT);CREATE TABLE IF NOT EXISTS checks(slot INTEGER PRIMARY KEY, result TEXT);")?;
     if !c.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name='batch')",
@@ -40,11 +40,12 @@ pub(super) fn summary(c: &Connection, s: &mut View) -> Result<()> {
     } else {
         s.seen = s.total;
     }
+    s.scan_errors = c.query_row("SELECT count(*) FROM scan_errors", [], |r| r.get(0))?;
     s.issues = c.query_row("SELECT count(*) FROM issues", [], |r| r.get(0))?;
     if s.phase == "중지됨"
         && !s.updated.is_empty()
         && s.total > 0
-        && s.copied + s.skipped + s.errors == 0
+        && s.copied + s.skipped + s.errors + s.missing == 0
     {
         s.phase = "진행 대기".into();
     }
@@ -92,6 +93,7 @@ pub(super) fn refresh(
     let batch: i64 = tx.query_row("SELECT coalesce(max(batch),0)+1 FROM cycle", [], |r| {
         r.get(0)
     })?;
+    let mut present = std::collections::HashSet::new();
     let (mut seen, mut added, mut changed) = (0u64, 0u64, 0u64);
     {
         let mut s = state();
@@ -100,6 +102,8 @@ pub(super) fn refresh(
         s.copied = 0;
         s.skipped = 0;
         s.errors = 0;
+        s.missing = 0;
+        s.scan_errors = 0;
         s.updated.clear();
         s.phase = "소스 탐색 중".into();
     }
@@ -136,6 +140,9 @@ pub(super) fn refresh(
                     added += 1;
                 }
                 Some((n, mut m, status, id)) => {
+                    if !initial.moving && matches!(status, 1 | 2) {
+                        present.insert(id);
+                    }
                     if m.is_none() && !initial.moving && matches!(status, 1 | 2) && n == size {
                         let out: Option<String> = legacy.query_row([id], |r| r.get(0))?;
                         if let Some(meta) = out.and_then(|p| {
@@ -153,7 +160,9 @@ pub(super) fn refresh(
                     }
                     let incomplete = status == 0 || status == 3;
                     if incomplete
+                        || status == 4
                         || initial.moving
+                        || m == Some(0)
                         || (stamp == 0 && mtp::is(&initial.src))
                         || n != size
                         || m != Some(stamp)
@@ -178,6 +187,28 @@ pub(super) fn refresh(
             Ok(())
         })?;
     }
+    let problems = source.scan_problems();
+    // An absent original can return with a reused name, byte length and timestamp.
+    // Keep its successful output, but require a content comparison when it returns.
+    if !first && !initial.moving && problems.is_empty() {
+        let mut query =
+            tx.prepare("SELECT id FROM files WHERE status IN(1,2) AND modified IS NOT 0")?;
+        let mut absent = vec![];
+        for id in query.query_map([], |r| r.get::<_, i64>(0))? {
+            let id = id?;
+            if !present.contains(&id) {
+                absent.push(id);
+            }
+        }
+        let mut mark = tx.prepare("UPDATE files SET modified=0 WHERE id=?")?;
+        for id in absent {
+            mark.execute([id])?;
+        }
+    }
+    tx.execute("DELETE FROM scan_errors", [])?;
+    for (path, reason) in &problems {
+        tx.execute("INSERT INTO scan_errors VALUES(?,?)", params![path, reason])?;
+    }
     // Keep unfinished records even if a device was unplugged after a native rename.
     tx.execute(
         "UPDATE files SET batch=?,status=0,error=NULL WHERE status IN(0,3) AND batch<>?",
@@ -188,7 +219,7 @@ pub(super) fn refresh(
     })?;
     let carry = total - added - changed;
     let updated = if first { String::new() } else { now() };
-    let synced = if total == 0 {
+    let synced = if total == 0 && problems.is_empty() {
         now()
     } else {
         initial.synced.clone()
@@ -211,6 +242,7 @@ pub(super) fn refresh(
     tx.commit()?;
     let mut s = state();
     s.total = total;
+    s.scan_errors = problems.len() as u64;
     s.seen = seen;
     s.added = added;
     s.changed = changed;
@@ -229,20 +261,23 @@ pub(super) fn verify(
 ) -> Result<()> {
     let tx = c.transaction()?;
     tx.execute("DELETE FROM issues", [])?;
+    let mut upgraded = Vec::new();
     let (mut checked, mut bad, mut unavailable) = (0u64, 0u64, 0u64);
     {
-        let mut q = tx.prepare("SELECT id,path,size,out FROM files WHERE status IN(1,2)")?;
+        let mut q = tx.prepare("SELECT CASE WHEN f.status IN(1,2) AND f.out=v.out THEN f.id ELSE -v.rowid END, f.path,v.size,v.out,v.digest FROM versions v JOIN files f ON v.file_id=f.id
+ UNION ALL SELECT id,path,size,out,NULL FROM files WHERE status IN(1,2) AND NOT EXISTS(SELECT 1 FROM versions v WHERE v.file_id=files.id AND v.out=files.out)")?;
         let mut rows = q.query([])?;
-        let mut report = tx.prepare("INSERT INTO issues VALUES(?,?)")?;
+        let mut report = tx.prepare("INSERT OR REPLACE INTO issues VALUES(?,?)")?;
         while let Some(r) = rows.next()? {
             check()?;
             let id: i64 = r.get(0)?;
             let key: String = r.get(1)?;
             let size: u64 = r.get(2)?;
             let label: String = r.get(3)?;
+            let digest: Option<Vec<u8>> = r.get(4)?;
             let path = b.join(&label);
             let result = (|| -> Result<()> {
-                if let Some(r) = route {
+                if let Some(r) = route.filter(|r| !r.inbound()) {
                     if !r.verify(&key, &label, size, deep)? {
                         unavailable += 1;
                     }
@@ -254,32 +289,57 @@ pub(super) fn verify(
                 );
                 ensure!(path.metadata()?.len() == size, "타겟 크기 불일치");
                 if deep {
-                    let src = a.join(&key);
-                    if !src.try_exists()? {
-                        unavailable += 1;
+                    if let Some(expected) = digest {
+                        ensure!(
+                            hash(File::open(&path)?)?.as_bytes().as_slice() == expected,
+                            "백업 시점과 내용 불일치"
+                        );
                         return Ok(());
                     }
-                    ensure!(
-                        !reparse(&src)? && src.canonicalize()?.starts_with(a),
-                        "소스 경로 변경"
-                    );
-                    ensure!(
-                        hash(File::open(src)?)? == hash(File::open(&path)?)?,
-                        "내용 불일치"
-                    );
+                    let original = if let Some(r) = route {
+                        r.source_hash(&key)?
+                    } else if a.as_os_str().is_empty() {
+                        None
+                    } else {
+                        let src = a.join(&key);
+                        if !src.try_exists()? {
+                            None
+                        } else {
+                            ensure!(
+                                !reparse(&src)? && src.canonicalize()?.starts_with(a),
+                                "소스 경로 변경"
+                            );
+                            Some(hash(File::open(src)?)?)
+                        }
+                    };
+                    if let Some(original) = original {
+                        ensure!(original == hash(File::open(&path)?)?, "내용 불일치");
+                        upgraded.push((id, original, label.clone(), size));
+                    } else {
+                        unavailable += 1;
+                    }
                 }
                 Ok(())
             })();
             if let Err(e) = result {
                 check()?;
+                if e.is::<mtp::recovery::Offline>() {
+                    return Err(e).with_context(|| format!("[백업 검증] {key}"));
+                }
                 bad += 1;
-                report.execute(params![id, format!("{} · {e}", label)])?;
+                report.execute(params![id, format!("[백업 검증] {} · {e:#}", label)])?;
             }
             checked += 1;
             if checked % 32 == 0 {
                 state().file = format!("검사한 파일 {checked}개")
             }
         }
+    }
+    for (id, h, out, size) in upgraded {
+        tx.execute(
+            "INSERT OR IGNORE INTO versions(file_id,digest,out,size) VALUES(?,?,?,?)",
+            params![id, h.as_bytes().as_slice(), out, size],
+        )?;
     }
     let n = if let Some(r) = route {
         r.count()?
@@ -293,7 +353,7 @@ pub(super) fn verify(
         checked,
         bad,
         if unavailable > 0 {
-            format!(" · 원본 없음 {unavailable}건은 크기만 검사")
+            format!(" · 비교 기준 없는 {unavailable}건은 크기만 검사")
         } else {
             String::new()
         }

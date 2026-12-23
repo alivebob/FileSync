@@ -137,6 +137,8 @@ extern "C" HRESULT children(Device* d,W parent,Row row,void* ctx){
         ULONG n=0;
         TRY(it->Next(1,&id.p,&n));
         if(!n)break;
+        Text name;
+        auto readEntry=[&]()->HRESULT{
         ComPtr<IPortableDeviceValues> p;
         TRY(d->props->GetValues(id.p,d->keys.Get(),&p));
         GUID type={};
@@ -144,10 +146,9 @@ extern "C" HRESULT children(Device* d,W parent,Row row,void* ctx){
         bool folder=type==WPD_CONTENT_TYPE_FOLDER;
         if(type==WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT){
             GUID category={};
-            if(FAILED(p->GetGuidValue(WPD_FUNCTIONAL_OBJECT_CATEGORY,&category)) || category!=WPD_FUNCTIONAL_CATEGORY_STORAGE)continue;
+            if(FAILED(p->GetGuidValue(WPD_FUNCTIONAL_OBJECT_CATEGORY,&category)) || category!=WPD_FUNCTIONAL_CATEGORY_STORAGE)return S_FALSE;
             folder=true;
         }
-        Text name;
         if(FAILED(p->GetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME,&name.p))||!name.p||!*name.p){
             CoTaskMemFree(name.p);name.p=nullptr;
             TRY(p->GetStringValue(WPD_OBJECT_NAME,&name.p));
@@ -155,6 +156,11 @@ extern "C" HRESULT children(Device* d,W parent,Row row,void* ctx){
         UINT64 size=0;
         if(!folder)TRY(p->GetUnsignedLargeIntegerValue(WPD_OBJECT_SIZE,&size));
         if(!row(ctx,id.p,name.p,folder,size,timestamp(p.Get(),WPD_OBJECT_DATE_MODIFIED),timestamp(p.Get(),WPD_OBJECT_DATE_CREATED)))return E_ABORT;
+        return S_OK;
+        };
+        HRESULT status=readEntry();
+        if(status==E_ABORT)return status;
+        if(FAILED(status)&&!row(ctx,id.p,name.p,-1,static_cast<DWORD>(status),0,0))return E_ABORT;
     }
     return S_OK;
 }
@@ -192,7 +198,7 @@ extern "C" HRESULT create_wpd(Device* d,W parent,W name,HANDLE file,UINT64 size,
     row(ctx,id.p,name,!file,0,0,0);
     return S_OK;
 }
-extern "C" HRESULT download_wpd(Device* d,W id,HANDLE file,Tick tick,void* ctx){
+extern "C" HRESULT download_wpd(Device* d,W id,HANDLE file,Tick tick,void* ctx,void (*observe)(void*,const BYTE*,ULONG)){
     ComPtr<IPortableDeviceResources> res;
     TRY(d->content->Transfer(&res));
     ComPtr<IStream> stream;
@@ -204,6 +210,7 @@ extern "C" HRESULT download_wpd(Device* d,W id,HANDLE file,Tick tick,void* ctx){
         ULONG n=0,wrote=0;
         TRY(stream->Read(buf.data(),ULONG(buf.size()),&n));
         if(!n)break;
+        observe(ctx,buf.data(),n);
         if(!WriteFile(file,buf.data(),n,&wrote,nullptr))return HRESULT_FROM_WIN32(GetLastError());
         if(n!=wrote)return STG_E_WRITEFAULT;
     }

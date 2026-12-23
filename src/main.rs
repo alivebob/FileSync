@@ -158,8 +158,8 @@ async fn errors(
     };
     tauri::async_runtime::spawn_blocking(move||->anyhow::Result<_>{
  let c=db(&path)?;
- let mut q=c.prepare(if verification{"SELECT job.src,files.path,issues.reason FROM files JOIN issues USING(id),job ORDER BY files.id LIMIT ? OFFSET ?"}else{"SELECT job.src,files.path,error FROM files,job WHERE status=3 ORDER BY id LIMIT ? OFFSET ?"})?;
- let rows=q.query_map(rusqlite::params![if export{-1}else{100},offset],|r|Ok((Path::new(&r.get::<_,String>(0)?).join(r.get::<_,String>(1)?).display().to_string(),r.get::<_,String>(2)?)))?;
+ let mut q=c.prepare(if verification{"SELECT job.src,files.path,issues.reason FROM issues LEFT JOIN versions v ON issues.id<0 AND v.rowid=-issues.id JOIN files ON files.id=coalesce(v.file_id,issues.id),job ORDER BY issues.id LIMIT ? OFFSET ?"}else{"SELECT job.src,files.path,error FROM files,job WHERE status IN(3,4) AND batch=coalesce((SELECT batch FROM cycle),0) UNION ALL SELECT job.src,scan_errors.path,reason FROM scan_errors,job ORDER BY 2 LIMIT ? OFFSET ?"})?;
+ let rows=q.query_map(rusqlite::params![if export{-1}else{100},offset],|r|Ok((Path::new(&mtp::recovery::display(&r.get::<_,String>(0)?)).join(r.get::<_,String>(1)?).display().to_string(),r.get::<_,String>(2)?)))?;
  let mut list=vec![];
  if let Some(p)=target{
  let mut f=std::fs::File::create_new(p)?;

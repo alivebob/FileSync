@@ -15,7 +15,14 @@ extern "C" {
     fn device_profile(d: Ptr, receive: extern "C" fn(Ptr, W, W, W, bool), ctx: Ptr) -> i32;
     fn disconnect_wpd(d: Ptr);
     fn children(d: Ptr, p: W, row: Row, c: Ptr) -> i32;
-    fn download_wpd(d: Ptr, id: W, file: Ptr, tick: Tick, c: Ptr) -> i32;
+    fn download_wpd(
+        d: Ptr,
+        id: W,
+        file: Ptr,
+        tick: Tick,
+        c: Ptr,
+        observe: extern "C" fn(Ptr, *const u8, u32),
+    ) -> i32;
     fn create_wpd(d: Ptr, p: W, name: W, file: Ptr, size: u64, row: Row, tick: Tick, c: Ptr)
         -> i32;
 }
@@ -33,10 +40,18 @@ unsafe fn string(p: W) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
 }
 #[derive(Debug)]
-pub struct DeviceError(i32);
+pub struct DeviceError(pub(super) i32);
+impl DeviceError {
+    pub fn disconnected(&self) -> bool {
+        matches!(
+            self.0 as u32,
+            0x8007048F | 0x80010108 | 0x800706BA | 0x80070037
+        )
+    }
+}
 impl std::fmt::Display for DeviceError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f,"장치 또는 폴더 접근 실패 (0x{:08X}) · 잠금을 풀고 Android 파일 전송 또는 iPhone의 이 컴퓨터 신뢰를 확인하세요",self.0)
+        write!(f, "휴대폰 접근 실패 (0x{:08X})", self.0)
     }
 }
 impl std::error::Error for DeviceError {}
@@ -70,7 +85,25 @@ pub struct Entry {
 #[derive(Default)]
 struct Rows {
     items: Vec<Entry>,
+    problems: Vec<(String, i32)>,
     control: bool,
+    stream: Option<Stream>,
+}
+struct Stream {
+    hasher: blake3::Hasher,
+    start: Instant,
+    bytes: u64,
+}
+extern "C" fn observe(c: Ptr, p: *const u8, n: u32) {
+    let rows = unsafe { &mut *(c as *mut Rows) };
+    if let Some(s) = &mut rows.stream {
+        s.hasher
+            .update(unsafe { std::slice::from_raw_parts(p, n as usize) });
+        s.bytes += n as u64;
+        let mut v = state();
+        v.download_rate = (v.download_bytes + s.bytes) as f64
+            / (v.download_time + s.start.elapsed().as_secs_f64()).max(0.001);
+    }
 }
 impl Rows {
     fn ptr(&mut self) -> Ptr {
@@ -82,6 +115,14 @@ extern "C" fn tick(c: Ptr) -> bool {
 }
 extern "C" fn push(c: Ptr, id: W, name: W, dir: i32, size: u64, stamp: u64, created: u64) -> bool {
     let r = unsafe { &mut *(c as *mut Rows) };
+    if dir < 0 {
+        let mut label = unsafe { string(name) };
+        if label.is_empty() {
+            label = format!("장치 항목 {}", unsafe { string(id) })
+        }
+        r.problems.push((label, size as i32));
+        return tick(c);
+    }
     r.items.push(Entry {
         id: unsafe { string(id) },
         name: unsafe { string(name) },
@@ -128,7 +169,7 @@ extern "C" fn receive_profile(c: Ptr, maker: W, model: W, protocol: W, phone: bo
         };
     }
 }
-pub struct Device(Ptr);
+pub struct Device(Ptr, String);
 impl Device {
     pub fn properties(&self) -> Properties {
         let mut info = Properties::default();
@@ -148,29 +189,88 @@ impl Device {
     pub fn open(id: &str, write: bool) -> Result<Self> {
         let mut p = std::ptr::null_mut();
         ok(unsafe { connect_wpd(wide(id).as_ptr(), write, &mut p) })?;
-        Ok(Self(p))
+        Ok(Self(p, id.into()))
     }
 }
+pub type Listing = (Vec<Entry>, Vec<(String, i32)>);
 pub trait Transport {
+    fn enumerate(&self, parent: &str, control: bool) -> Result<Listing> {
+        Ok((self.read(parent, control)?, vec![]))
+    }
+    fn online(&self) -> bool {
+        true
+    }
     fn read(&self, parent: &str, control: bool) -> Result<Vec<Entry>>;
     fn download(&self, id: &str, f: &File) -> Result<()>;
+    fn receive(&self, id: &str, f: &File) -> Result<blake3::Hash> {
+        use std::io::Seek;
+        self.download(id, f)?;
+        let mut reader = f.try_clone()?;
+        reader.rewind()?;
+        hash(reader)
+    }
     fn create(&self, parent: &str, name: &str, f: Option<&File>, size: u64) -> Result<Entry>;
 }
 impl Transport for Device {
+    fn online(&self) -> bool {
+        list().is_ok_and(|items| items.iter().any(|e| e.id.eq_ignore_ascii_case(&self.1)))
+    }
     fn read(&self, parent: &str, control: bool) -> Result<Vec<Entry>> {
+        let (items, errors) = self.enumerate(parent, control)?;
+        if let Some((name, hr)) = errors.first() {
+            return Err(DeviceError(*hr)).with_context(|| format!("[항목 정보 조회] {name}"));
+        }
+        Ok(items)
+    }
+    fn enumerate(&self, parent: &str, control: bool) -> Result<Listing> {
         let mut r = Rows {
             control,
             ..Default::default()
         };
         ok(unsafe { children(self.0, wide(parent).as_ptr(), push, r.ptr()) })?;
-        Ok(r.items)
+        Ok((r.items, r.problems))
     }
     fn download(&self, id: &str, f: &File) -> Result<()> {
         let mut r = Rows {
             control: true,
             ..Default::default()
         };
-        ok(unsafe { download_wpd(self.0, wide(id).as_ptr(), f.as_raw_handle(), tick, r.ptr()) })
+        ok(unsafe {
+            download_wpd(
+                self.0,
+                wide(id).as_ptr(),
+                f.as_raw_handle(),
+                tick,
+                r.ptr(),
+                observe,
+            )
+        })
+    }
+    fn receive(&self, id: &str, f: &File) -> Result<blake3::Hash> {
+        let mut r = Rows {
+            control: true,
+            stream: Some(Stream {
+                hasher: blake3::Hasher::new(),
+                start: Instant::now(),
+                bytes: 0,
+            }),
+            ..Default::default()
+        };
+        ok(unsafe {
+            download_wpd(
+                self.0,
+                wide(id).as_ptr(),
+                f.as_raw_handle(),
+                tick,
+                r.ptr(),
+                observe,
+            )
+        })?;
+        let stream = r.stream.unwrap();
+        let mut v = state();
+        v.download_time += stream.start.elapsed().as_secs_f64();
+        v.download_bytes += stream.bytes;
+        Ok(stream.hasher.finalize())
     }
     fn create(&self, parent: &str, name: &str, f: Option<&File>, size: u64) -> Result<Entry> {
         let mut r = Rows {

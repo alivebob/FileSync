@@ -1,7 +1,10 @@
 #[path = "phone.rs"]
 pub mod phone;
+#[path = "recovery.rs"]
+pub(crate) mod recovery;
 use super::wpd::{self, Com, Device, Entry};
 use super::*;
+use recovery::{Gone, Offline, Recovery};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -105,9 +108,8 @@ pub fn browse(path: &str) -> Result<Vec<(String, String, Option<phone::Profile>)
     }
     let remote = Remote::open(path, false, false)?;
     let mut result = vec![];
-    for f in remote.device.read(&remote.root, false)? {
+    for f in supported(remote.listing("", &remote.root, false)?) {
         if f.folder {
-            valid(&f.name)?;
             result.push((f.name.clone(), format!("{path}/{}", f.name), None))
         }
     }
@@ -122,10 +124,157 @@ pub fn inspect(path: &str) -> Result<[u64; 6]> {
         bins[crate::filter::kind(Path::new(key)).trailing_zeros() as usize] += 1;
         Ok(())
     })?;
+    if bins.iter().all(|n| *n == 0) {
+        if let Some((path, reason)) = r.recovery.problems.borrow().first() {
+            anyhow::bail!("[소스 탐색] {path} · {reason}")
+        }
+    }
     Ok(bins)
 }
 
+// WPD stays on its COM thread. Hand off only the staged PC file and
+// metadata to a single publisher to preserve name collision ordering.
+struct Received {
+    temp: NamedTempFile,
+    entry: Entry,
+    digest: blake3::Hash,
+}
+impl Received {
+    fn publish(self, dst: &Path, mode: u8) -> TransferResult {
+        let path = dst.join(&self.entry.name);
+        self.publish_once(dst, mode)
+            .with_context(|| format!("[타겟 저장 / 검증] {}", path.display()))
+    }
+    fn publish_once(self, dst: &Path, mode: u8) -> TransferResult {
+        check()?;
+        let Self {
+            temp,
+            entry: e,
+            digest,
+        } = self;
+        let modified = filetime(e.stamp).unwrap_or_else(SystemTime::now);
+        let fallback: DateTime<Local> = if mode == 1 {
+            filetime(e.created).unwrap_or(modified)
+        } else {
+            modified
+        }
+        .into();
+        let date = if mode == 2 {
+            crate::capture::captured(temp.path())
+        } else {
+            None
+        }
+        .unwrap_or_else(|| fallback.date_naive());
+        let (out, duplicate) = destination(&e.name, dst, date, e.size, || Ok(digest))?;
+        let label = out.to_string_lossy().into_owned();
+        if let Some(existing) = duplicate {
+            return Ok((2, label, existing));
+        }
+        temp.as_file().set_modified(modified)?;
+        temp.as_file().sync_all()?;
+        ensure!(hash(temp.reopen()?)? == digest, "복사본 검증 실패");
+        check()?;
+        temp.persist_noclobber(&out)
+            .map_err(|e| e.error)
+            .with_context(|| format!("[저장 완료 처리] {}", out.display()))?;
+        state().bytes += e.size;
+        Ok((1, label, digest.to_string()))
+    }
+}
+impl Remote {
+    fn receive(&self, file: &PendingFile, dst: &Path) -> Result<Received> {
+        self.retry(&file.key, "원본 조회 / 수신", true, || {
+            self.receive_once(file, dst)
+        })
+    }
+    fn receive_once(&self, file: &PendingFile, dst: &Path) -> Result<Received> {
+        let e = self.required(&file.key)?;
+        ensure!(
+            !e.folder && e.size == file.size && file.modified == Some(e.stamp),
+            "소스가 변경되었습니다. 소스 업데이트 후 진행하세요"
+        );
+        let suffix = Path::new(&e.name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let temp = tempfile::Builder::new()
+            .prefix(".filesync-")
+            .suffix(&format!(".{suffix}"))
+            .tempfile_in(dst)?;
+        let result = self
+            .device
+            .receive(&e.id, temp.as_file())
+            .context("[휴대폰 데이터 읽기]");
+        let digest = if self.apple {
+            result
+                .context("iPhone 원본 접근 실패 · 잠금 해제와 iCloud 원본 다운로드를 확인하세요")?
+        } else {
+            result?
+        };
+        ensure!(
+            temp.as_file().metadata()?.len() == e.size,
+            "휴대폰 파일 크기 불일치 · 원본 유지 설정을 확인하세요"
+        );
+        Ok(Received {
+            temp,
+            entry: e,
+            digest,
+        })
+    }
+}
+impl Route {
+    pub fn inbound(&self) -> bool {
+        self.src.is_some() && self.dst.is_none()
+    }
+    pub fn transfers(&self, v: &View, group: &[PendingFile]) -> Vec<(i64, TransferResult)> {
+        let first = &group[0];
+        if !self.inbound() {
+            return vec![(first.id, self.transfer(v, first))];
+        }
+        let phone = self.src.as_ref().unwrap();
+        let dst = &self.b;
+        if group.len() == 1 {
+            return vec![(
+                first.id,
+                phone
+                    .receive(first, dst)
+                    .and_then(|r| r.publish(dst, v.created)),
+            )];
+        }
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, Result<Received>)>(0);
+            let worker = scope.spawn(move || {
+                let mut results = Vec::new();
+                for (id, received) in rx {
+                    let result = received.and_then(|r| r.publish(dst, v.created));
+                    let failed = result.is_err();
+                    results.push((id, result));
+                    if failed {
+                        break;
+                    }
+                }
+                results
+            });
+            for f in group {
+                state().file = f.key.clone();
+                let received = phone.receive(f, dst);
+                let failed = received.is_err();
+                if tx.send((f.id, received)).is_err() || failed {
+                    break;
+                }
+            }
+            drop(tx);
+            worker
+                .join()
+                .unwrap_or_else(|_| vec![(first.id, Err(anyhow::anyhow!("휴대폰 복사 처리 실패")))])
+        })
+    }
+}
+
 struct Remote {
+    recovery: Recovery,
+    scanned: RefCell<HashMap<String, Entry>>,
+    parents: RefCell<HashMap<String, String>>,
     apple: bool,
     device: Box<dyn wpd::Transport>,
     root: String,
@@ -133,9 +282,14 @@ struct Remote {
     cache: RefCell<HashMap<String, HashMap<String, Entry>>>,
     capture: RefCell<Option<chrono::NaiveDate>>,
 }
+// Ignore unrepresentable entries only during enumeration. Explicit paths
+// and destination names still have to pass strict validation.
+fn supported(rows: Vec<Entry>) -> impl Iterator<Item = Entry> {
+    rows.into_iter().filter(|entry| valid(&entry.name).is_ok())
+}
 fn index(rows: Vec<Entry>) -> Result<HashMap<String, Entry>> {
     let mut map = HashMap::new();
-    for f in rows {
+    for f in supported(rows) {
         let name = f.name.to_lowercase();
         ensure!(
             map.insert(name.clone(), f).is_none(),
@@ -146,6 +300,9 @@ fn index(rows: Vec<Entry>) -> Result<HashMap<String, Entry>> {
 }
 impl Remote {
     fn open(path: &str, write: bool, control: bool) -> Result<Self> {
+        recovery::opening(path, control, || Self::open_once(path, write, control))
+    }
+    fn open_once(path: &str, write: bool, control: bool) -> Result<Self> {
         let (_, parts) = parse(path)?;
         let entry = phone::lookup(path)?;
         let reader = Device::open(&entry.id, false)?;
@@ -162,7 +319,8 @@ impl Remote {
         for name in parts {
             let entries = index(
                 device
-                    .read(&root, control)?
+                    .enumerate(&root, control)?
+                    .0
                     .into_iter()
                     .filter(|e| e.folder)
                     .collect(),
@@ -175,6 +333,12 @@ impl Remote {
                 .clone();
         }
         Ok(Self {
+            recovery: Recovery {
+                path: path.into(),
+                ..Default::default()
+            },
+            scanned: Default::default(),
+            parents: Default::default(),
             apple,
             device,
             root,
@@ -183,22 +347,35 @@ impl Remote {
         })
     }
     fn walk(&self, control: bool, f: &mut dyn FnMut(&str, &Entry) -> Result<()>) -> Result<()> {
-        let mut todo = vec![(String::new(), self.root.clone())];
+        self.recovery.problems.borrow_mut().clear();
+        let mut todo = vec![(String::new(), self.root_id())];
         let mut visited = std::collections::HashSet::new();
         while let Some((prefix, id)) = todo.pop() {
             ensure!(visited.insert(id.clone()), "순환 폴더 감지");
-            let entries = self.device.read(&id, control)?;
+            let entries = match self.listing(&prefix, &id, control) {
+                Ok(rows) => rows,
+                Err(e) if e.is::<Gone>() => continue,
+                Err(e)
+                    if !prefix.is_empty() && !e.is::<Offline>() && e.is::<wpd::DeviceError>() =>
+                {
+                    self.recovery
+                        .problems
+                        .borrow_mut()
+                        .push((prefix.clone(), format!("{e:#}")));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if id == "DEVICE" {
                 ensure!(
                     !entries.is_empty(),
                     "휴대폰 잠금을 풀고 파일 전송 또는 이 컴퓨터 신뢰를 선택하세요"
                 );
             }
-            for e in entries {
+            for e in supported(entries) {
                 if control {
                     check()?;
                 }
-                valid(&e.name)?;
                 let key = format!("{}{}", prefix, e.name);
                 if e.folder {
                     todo.push((format!("{key}\\"), e.id))
@@ -210,24 +387,50 @@ impl Remote {
         Ok(())
     }
     fn child(&self, parent: &str, name: &str) -> Result<Option<Entry>> {
+        self.child_control(parent, name, true)
+    }
+    fn child_control(&self, parent: &str, name: &str, control: bool) -> Result<Option<Entry>> {
         valid(name)?;
         let mut cache = self.cache.borrow_mut();
         if !cache.contains_key(parent) {
             if cache.len() >= 4 {
                 cache.clear();
             }
-            cache.insert(parent.into(), index(self.device.read(parent, true)?)?);
+            let (items, errors) = self.device.enumerate(parent, control)?;
+            if let Some((failed, hr)) = errors.first() {
+                let map = index(items)?;
+                if let Some(e) = map.get(&name.to_lowercase()) {
+                    return Ok(Some(e.clone()));
+                }
+                return Err(wpd::DeviceError(*hr))
+                    .with_context(|| format!("[항목 정보 조회] {failed}"));
+            }
+            cache.insert(parent.into(), index(items)?);
         }
         Ok(cache[parent].get(&name.to_lowercase()).cloned())
     }
     fn find(&self, key: &str) -> Result<Option<Entry>> {
-        let mut parent = self.root.clone();
+        self.find_control(key, true)
+    }
+    fn find_control(&self, key: &str, control: bool) -> Result<Option<Entry>> {
+        if let Some(e) = self.scanned.borrow().get(key) {
+            return Ok(Some(e.clone()));
+        }
+        if let Some((dir, name)) = key.rsplit_once('\\') {
+            if let Some(parent) = self.parents.borrow().get(dir) {
+                return self.child_control(parent, name, control);
+            }
+        }
+        let mut parent = self.root_id();
         let mut parts = key.split('\\').peekable();
         while let Some(name) = parts.next() {
-            let Some(e) = self.child(&parent, name)? else {
+            let Some(e) = self.child_control(&parent, name, control)? else {
                 return Ok(None);
             };
             if parts.peek().is_none() {
+                if let Some((dir, _)) = key.rsplit_once('\\') {
+                    self.parents.borrow_mut().insert(dir.into(), parent);
+                }
                 return Ok(Some(e));
             }
             ensure!(e.folder, "장치 경로가 폴더가 아닙니다");
@@ -294,13 +497,23 @@ fn filetime(t: u64) -> Option<SystemTime> {
 }
 struct Phone<'a>(&'a Remote, u8, u8);
 impl Source for Phone<'_> {
+    fn scan_problems(&self) -> Vec<(String, String)> {
+        self.0.recovery.problems.take()
+    }
     fn captured(&self, _: &str) -> Option<chrono::NaiveDate> {
         *self.0.capture.borrow()
     }
     fn scan(&self, f: &mut dyn FnMut(String, u64, u64) -> Result<()>) -> Result<()> {
+        self.0.recovery.missing.borrow_mut().clear();
+        self.0.scanned.borrow_mut().clear();
         self.0.walk(true, &mut |key, e| {
             if crate::filter::kind(Path::new(key)) & self.1 != 0 {
                 f(key.into(), e.size, e.stamp)?;
+                // Session-local only: WPD object IDs are invalid after a reconnect.
+                let mut map = self.0.scanned.borrow_mut();
+                if map.len() < 100_000 {
+                    map.insert(key.into(), e.clone());
+                }
             }
             Ok(())
         })
@@ -310,7 +523,9 @@ impl Source for Phone<'_> {
             .0
             .find(key)?
             .context("휴대폰 원본을 찾을 수 없습니다")?;
-        let tmp = self.0.download(&e)?;
+        let tmp = self.0.retry(key, "원본 다운로드", true, || {
+            self.0.download(&self.0.required(key)?)
+        })?;
         if self.2 == 2 {
             *self.0.capture.borrow_mut() = crate::capture::captured(tmp.path());
         }
@@ -329,7 +544,7 @@ fn upload(dst: &Remote, source: &dyn Source, key: &str, date: u8) -> TransferRes
     let date = media_date(source, key, &media, date)?;
     let year = date.format("%Y").to_string();
     let month = date.format("%m").to_string();
-    let mut parent = dst.root.clone();
+    let mut parent = dst.root_id();
     for name in [&year, &month] {
         let folder = match dst.child(&parent, name)? {
             Some(e) => e,
@@ -487,24 +702,38 @@ impl Route {
                 == Some(id)
         })
     }
-    pub fn transfer(&self, v: &View, file: &PendingFile) -> TransferResult {
-        let source = self.source(v);
-        if let Some(r) = &self.src {
-            let e = r
-                .find(&file.key)?
-                .context("휴대폰 원본을 찾을 수 없습니다")?;
-            ensure!(
-                e.size == file.size && file.modified == Some(e.stamp),
-                "소스가 변경되었습니다. 소스 업데이트 후 진행하세요"
-            );
-        }
-        if let Some(dst) = &self.dst {
-            upload(dst, source.as_ref(), &file.key, v.created)
-        } else {
-            plan_file(source.as_ref(), &file.key, &self.b, v.created).and_then(copy_planned)
-        }
+    fn transfer(&self, v: &View, file: &PendingFile) -> TransferResult {
+        let dst = self.dst.as_ref().context("휴대폰 타겟 없음")?;
+        dst.retry(&file.key, "휴대폰 저장 / 검증", true, || {
+            let source = self.source(v);
+            if let Some(r) = &self.src {
+                let e = r.required(&file.key)?;
+                ensure!(
+                    e.size == file.size && file.modified == Some(e.stamp),
+                    "소스가 변경되었습니다. 소스 업데이트 후 진행하세요"
+                );
+            }
+            upload(
+                self.dst.as_ref().context("휴대폰 타겟 없음")?,
+                source.as_ref(),
+                &file.key,
+                v.created,
+            )
+        })
+    }
+    pub fn source_hash(&self, key: &str) -> Result<Option<blake3::Hash>> {
+        let src = self.src.as_ref().context("휴대폰 소스 없음")?;
+        src.retry(key, "기존 백업 원본 대조", true, || {
+            src.find(key)?.map(|e| src.digest(&e)).transpose()
+        })
     }
     pub fn verify(&self, key: &str, label: &str, size: u64, deep: bool) -> Result<bool> {
+        let r = self.src.as_ref().or(self.dst.as_ref()).unwrap();
+        r.retry(key, "백업 검증", true, || {
+            self.verify_once(key, label, size, deep)
+        })
+    }
+    fn verify_once(&self, key: &str, label: &str, size: u64, deep: bool) -> Result<bool> {
         let digest = if let Some(dst) = &self.dst {
             let e = dst.find(label)?.context("타겟 파일 없음")?;
             ensure!(!e.folder && e.size == size, "타겟 크기 불일치");
@@ -585,6 +814,9 @@ mod tests {
     }
     fn simulated(root: &Path) -> Remote {
         Remote {
+            recovery: Recovery::default(),
+            scanned: Default::default(),
+            parents: Default::default(),
             apple: false,
             device: Box::new(Sim(root.into())),
             root: root.display().to_string(),
@@ -689,8 +921,132 @@ mod tests {
         assert_eq!(state().added, 1);
         fs::remove_file(album.join("IMG_0100.MOV"))?;
         let error = source.open(r"DCIM\100APPLE\IMG_0100.MOV").err().unwrap();
-        assert!(error.to_string().contains("iCloud"));
+        assert!(format!("{error:#}").contains("iCloud"));
         *state() = View::default();
+        Ok(())
+    }
+    #[test]
+    fn skip_unsupported_phone_names() -> Result<()> {
+        let _guard = crate::TEST_LOCK.lock().unwrap();
+        *state() = View::default();
+        struct Mixed(Sim);
+        impl wpd::Transport for Mixed {
+            fn read(&self, parent: &str, control: bool) -> Result<Vec<Entry>> {
+                let mut rows = self.0.read(parent, control)?;
+                for (name, folder) in [
+                    ("https:", true),
+                    ("https:", true),
+                    ("bad:photo.jpg", false),
+                    ("NUL.mov", false),
+                ] {
+                    rows.insert(
+                        0,
+                        Entry {
+                            id: "never-open".into(),
+                            name: name.into(),
+                            folder,
+                            size: 0,
+                            stamp: 0,
+                            created: 0,
+                        },
+                    );
+                }
+                Ok(rows)
+            }
+            fn download(&self, id: &str, f: &File) -> Result<()> {
+                self.0.download(id, f)
+            }
+            fn create(&self, _: &str, _: &str, _: Option<&File>, _: u64) -> Result<Entry> {
+                unreachable!()
+            }
+        }
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("phone");
+        fs::create_dir_all(root.join("DCIM"))?;
+        fs::write(root.join("DCIM/photo.jpg"), "image")?;
+        fs::write(root.join("video.mov"), "movie")?;
+        let mut remote = simulated(&root);
+        remote.device = Box::new(Mixed(Sim(root)));
+        let mut count = 0;
+        remote.walk(false, &mut |_, _| {
+            count += 1;
+            Ok(())
+        })?;
+        assert_eq!(count, 2);
+        let phone = Phone(&remote, crate::filter::MEDIA, 0);
+        let mut keys = vec![];
+        phone.scan(&mut |k, _, _| {
+            keys.push(k);
+            Ok(())
+        })?;
+        keys.sort();
+        assert_eq!(keys, [r"DCIM\photo.jpg", "video.mov"]);
+        let dst = tmp.path().join("backup");
+        fs::create_dir(&dst)?;
+        for k in keys {
+            let (_, path, _) = copy_planned(plan_file(&phone, &k, &dst.canonicalize()?, 0)?)?;
+            assert!(Path::new(&path).is_file());
+        }
+        assert!(remote.find("https:").is_err());
+        Ok(())
+    }
+    #[test]
+
+    fn inbound_pipeline_preserves_both_versions_and_skips_duplicates() -> Result<()> {
+        let _guard = crate::TEST_LOCK.lock().unwrap();
+        *state() = View::default();
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("phone");
+        let dir = tmp.path().join("pc");
+        fs::create_dir(&dir)?;
+        for (name, bytes) in [("a", "abc"), ("b", "xyz"), ("c", "xyz")] {
+            let folder = root.join(name);
+            fs::create_dir_all(&folder)?;
+            fs::write(folder.join("same.jpg"), bytes)?;
+        }
+        let dst = dir.canonicalize()?;
+        let route = Route {
+            src: Some(simulated(&root)),
+            dst: None,
+            a: PathBuf::new(),
+            b: dst.clone(),
+            ids: String::new(),
+            local_id: Some(identity(&dst)?),
+            _com: Com::init(false)?,
+        };
+        let v = View {
+            kinds: 3,
+            ..Default::default()
+        };
+        let mut group = vec![];
+        route.source(&v).scan(&mut |key, size, stamp| {
+            group.push(PendingFile {
+                id: group.len() as i64,
+                key,
+                size,
+                modified: Some(stamp),
+            });
+            Ok(())
+        })?;
+        group.sort_by_key(|f| f.key.clone());
+        let results = route.transfers(&v, &group);
+        assert_eq!(results.len(), 3);
+        for ((_, out), expected) in results.into_iter().zip([1, 1, 2]) {
+            let (status, path, digest) = out?;
+            assert_eq!(status, expected);
+            assert_eq!(hash(File::open(path)?)?.to_string(), digest);
+        }
+        assert_eq!(count(&dst, false)?, 2);
+        assert_eq!(state().bytes, 6);
+        assert_eq!(count(&root, false)?, 3);
+        state().stopping = true;
+        let paused = route.transfers(&v, &group);
+        *state() = View::default();
+        assert!(paused[0].1.is_err());
+        assert_eq!(count(&dst, false)?, 2);
+        for (_, out) in route.transfers(&v, &group) {
+            assert_eq!(out?.0, 2);
+        }
         Ok(())
     }
     #[test]
@@ -756,3 +1112,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "galaxy.rs"]
+mod galaxy;

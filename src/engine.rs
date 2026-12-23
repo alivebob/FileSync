@@ -39,11 +39,18 @@ pub struct View {
     pub target: u64,
     pub copied: u64,
     pub skipped: u64,
+    pub missing: u64,
+    pub scan_errors: u64,
     pub errors: u64,
     pub file: String,
     pub bytes: u64,
     pub seconds: f64,
     pub rate: f64,
+    pub download_rate: f64,
+    #[serde(skip)]
+    pub(crate) download_bytes: u64,
+    #[serde(skip)]
+    pub(crate) download_time: f64,
     pub eta: f64,
     pub active: bool,
     pub paused: bool,
@@ -132,11 +139,11 @@ pub fn restore(c: &Connection) -> Result<View> {
             match k {
                 1 => s.copied = n,
                 2 => s.skipped = n,
-                3 => s.errors = n,
+                3 => s.errors = n,4=>s.missing=n,
                 _ => {}
             }
         }
-        s.phase = if ready && s.total == s.copied + s.skipped + s.errors {
+        s.phase = if ready && s.total == s.copied + s.skipped + s.errors + s.missing {
             "완료"
         } else {
             "중지됨"
@@ -180,6 +187,9 @@ pub fn inspect_counts(root: &Path) -> Result<[u64; 6]> {
     Ok(bins)
 }
 trait Source {
+    fn scan_problems(&self) -> Vec<(String, String)> {
+        vec![]
+    }
     fn captured(&self, key: &str) -> Option<chrono::NaiveDate>;
     fn scan(&self, visit: &mut dyn FnMut(String, u64, u64) -> Result<()>) -> Result<()>;
     fn open(&self, key: &str) -> Result<Media>;
@@ -268,6 +278,18 @@ fn plan_file(
 ) -> Result<(Media, PathBuf, Option<String>)> {
     let media = source.open(key)?;
     let date = media_date(source, key, &media, created)?;
+    let (out, duplicate) = destination(key, dst, date, media.size, || {
+        hash(source.open(key)?.reader)
+    })?;
+    Ok((media, out, duplicate))
+}
+fn destination(
+    key: &str,
+    dst: &Path,
+    date: chrono::NaiveDate,
+    size: u64,
+    mut original: impl FnMut() -> Result<blake3::Hash>,
+) -> Result<(PathBuf, Option<String>)> {
     let mut dir = dst.to_owned();
     for part in ["%Y", "%m"] {
         dir.push(date.format(part).to_string());
@@ -297,19 +319,19 @@ fn plan_file(
             ))
         };
         if out.try_exists()? {
-            if reparse(&out)? || !out.is_file() || out.metadata()?.len() != media.size {
+            if reparse(&out)? || !out.is_file() || out.metadata()?.len() != size {
                 continue;
             }
             if expected.is_none() {
-                expected = Some(hash(source.open(key)?.reader)?)
+                expected = Some(original()?)
             }
             let digest = hash(File::open(&out)?)?;
             if Some(digest) == expected {
-                return Ok((media, out, Some(digest.to_string())));
+                return Ok((out, Some(digest.to_string())));
             }
             continue;
         }
-        return Ok((media, out, None));
+        return Ok((out, None));
     }
     unreachable!()
 }
@@ -748,7 +770,11 @@ fn direct_group(
     Ok(results)
 }
 
+#[cfg(test)]
 fn pending(c: &Connection, moving: bool) -> Result<Vec<PendingFile>> {
+    batch(c, moving, false)
+}
+fn batch(c: &Connection, moving: bool, phone: bool) -> Result<Vec<PendingFile>> {
     let mut q = c.prepare_cached(
         "SELECT id,path,size,modified FROM files WHERE status=0 ORDER BY id LIMIT ?",
     )?;
@@ -761,7 +787,7 @@ fn pending(c: &Connection, moving: bool) -> Result<Vec<PendingFile>> {
             size: r.get(2)?,
             modified: r.get(3)?,
         };
-        let large = !moving && file.size > 2 * 1024 * 1024;
+        let large = !moving && file.size > (if phone { 160 } else { 2 }) * 1024 * 1024;
         if large && !group.is_empty() {
             break;
         }
@@ -815,11 +841,48 @@ fn copy_group(
 pub fn run(path: &Path, mode: &str) -> Result<()> {
     let mut c = db(path)?;
     let initial = state().clone();
+    // A local archive remains verifiable after its source phone is disconnected.
+    if matches!(mode, "verify" | "deep") && mtp::is(&initial.src) && !mtp::is(&initial.dst) {
+        let b = Path::new(&initial.dst);
+        ensure!(
+            b.is_dir() && !reparse(b)?,
+            "[백업 검증] 타겟 연결 확인 · {}",
+            initial.dst
+        );
+        let b = b.canonicalize()?;
+        let saved: String = c.query_row("SELECT ids FROM roots", [], |r| r.get(0))?;
+        ensure!(
+            saved
+                .rsplit_once('|')
+                .is_some_and(|(_, id)| identity(&b).ok().as_deref() == Some(id)),
+            "[백업 검증] 타겟이 변경되었습니다 · {}",
+            initial.dst
+        );
+        let legacy=mode=="deep"&&c.query_row("SELECT EXISTS(SELECT 1 FROM files f WHERE f.status IN(1,2) AND NOT EXISTS(SELECT 1 FROM versions v WHERE v.file_id=f.id AND v.out=f.out))",[],|r|r.get::<_,bool>(0))?;
+        let source = if legacy {
+            mtp::Route::open(&initial, path, mode)
+                .ok()
+                .filter(|r| r.ids == saved)
+        } else {
+            None
+        };
+        check()?;
+        return inc::verify(&mut c, Path::new(""), &b, mode == "deep", source.as_ref());
+    }
     let route = if mtp::is(&initial.src) || mtp::is(&initial.dst) {
         Some(mtp::Route::open(&initial, path, mode)?)
     } else {
         None
     };
+    run_connected(path, mode, c, initial, route)
+}
+fn run_connected(
+    path: &Path,
+    mode: &str,
+    mut c: Connection,
+    initial: View,
+    route: Option<mtp::Route>,
+) -> Result<()> {
     let (a, b, ids) = if let Some(r) = &route {
         (r.a.clone(), r.b.clone(), r.ids.clone())
     } else {
@@ -834,7 +897,7 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
     );
     if mode == "start" {
         let t = c.transaction()?;
-        t.execute_batch("DELETE FROM cycle;DELETE FROM checks;DELETE FROM issues;DELETE FROM pending_renames;DELETE FROM pending_moves;DELETE FROM draft;DELETE FROM files;DELETE FROM job;CREATE TABLE IF NOT EXISTS roots(ids);DELETE FROM roots;")?;
+        t.execute_batch("DELETE FROM versions;DELETE FROM scan_errors;DELETE FROM cycle;DELETE FROM checks;DELETE FROM issues;DELETE FROM pending_renames;DELETE FROM pending_moves;DELETE FROM draft;DELETE FROM files;DELETE FROM job;CREATE TABLE IF NOT EXISTS roots(ids);DELETE FROM roots;")?;
         t.execute("INSERT INTO roots VALUES(?)", [&ids])?;
         t.execute(
             "INSERT INTO job(src,dst,created,ready,target,kinds,moving) VALUES(?,?,?,0,0,?,?)",
@@ -874,7 +937,7 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
             [],
             |r| r.get::<_, bool>(0),
         )? {
-        let n = if let Some(r)=&route{r.count()?}else{count(&b,true)?};
+        let n = if let Some(r)=&route{r.count()}else{count(&b,true)}.with_context(||format!("[타겟 집계] {}",mtp::recovery::display(&initial.dst)))?;
         c.execute("UPDATE job SET target=?", [n])?;
         n
     } else {
@@ -895,7 +958,12 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
         s.copied = counts.copied;
         s.skipped = counts.skipped;
         s.errors = counts.errors;
+        s.missing = counts.missing;
+        s.scan_errors = counts.scan_errors;
         s.target = n;
+        s.download_rate = 0.;
+        s.download_bytes = 0;
+        s.download_time = 0.;
         s.phase = if initial.moving {
             "이동 중"
         } else {
@@ -920,7 +988,11 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
                 flush = Instant::now();
             }
             check()?;
-            let group = pending(&c, initial.moving)?;
+            let group = batch(
+                &c,
+                initial.moving,
+                route.as_ref().is_some_and(|r| r.inbound()),
+            )?;
             let Some(first) = group.first() else { break };
             state().file = first.key.clone();
             ensure!(
@@ -932,7 +1004,7 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
                 "드라이브가 변경되었습니다"
             );
             let results = if let Some(r) = &route {
-                vec![(first.id, r.transfer(&initial, first))]
+                r.transfers(&initial, &group)
             } else if initial.moving {
                 let fast = if same_volume && group.len() > 1 {
                     direct_group(&mut c, &group, &source, &b, initial.created, &ids)?
@@ -954,12 +1026,27 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
             for (id, result) in results {
                 let (status, out, digest, error) = match result {
                     Ok((k, p, h)) => (k, p, h, String::new()),
+                    Err(e) if e.is::<mtp::recovery::Gone>() => {
+                        (4, String::new(), String::new(), format!("{e:#}"))
+                    }
                     Err(e) => {
                         check()?;
+                        let key: String =
+                            c.query_row("SELECT path FROM files WHERE id=?", [id], |r| r.get(0))?;
+                        let operation = if initial.moving {
+                            "파일 이동"
+                        } else {
+                            "파일 복사"
+                        };
+                        let e = e.context(format!(
+                            "[{operation}] {}\\{}",
+                            mtp::recovery::display(&initial.src),
+                            key
+                        ));
                         if (route.is_none() && (!a.is_dir() || !b.is_dir()))
-                            || (route
-                                .as_ref()
-                                .is_some_and(|r| e.is::<wpd::DeviceError>() || !r.connected()))
+                            || (route.as_ref().is_some_and(|r| {
+                                e.is::<mtp::recovery::Offline>() || !r.connected()
+                            }))
                             || matches!(
                                 e.downcast_ref::<std::io::Error>()
                                     .and_then(|e| e.raw_os_error()),
@@ -981,6 +1068,10 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
                     .to_string_lossy();
                 t.prepare_cached("UPDATE files SET status=?,error=?,out=? WHERE id=?")?
                     .execute(params![status, error, relative, id])?;
+                if matches!(status, 1 | 2) && !digest.is_empty() && !mtp::is(&initial.dst) {
+                    let hash = blake3::Hash::from_hex(&digest)?;
+                    t.prepare_cached("INSERT INTO versions(file_id,digest,out,size) SELECT id,?,?,size FROM files WHERE id=? ON CONFLICT(file_id,digest) DO UPDATE SET out=excluded.out,size=excluded.size")?.execute(params![hash.as_bytes().as_slice(),relative,id])?;
+                }
                 if initial.moving && status != 3 {
                     if digest.is_empty() {
                         t.execute("DELETE FROM pending_renames WHERE id=?", [id])?;
@@ -1002,6 +1093,7 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
                         }
                     }
                     2 => s.skipped += 1,
+                    4 => s.missing += 1,
                     _ => s.errors += 1,
                 }
                 done += 1;
@@ -1011,8 +1103,8 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
                 } else {
                     s.bytes as f64
                 }) / s.seconds.max(0.001);
-                s.eta =
-                    s.seconds * (s.total - s.copied - s.skipped - s.errors) as f64 / done as f64;
+                s.eta = s.seconds * (s.total - s.copied - s.skipped - s.errors - s.missing) as f64
+                    / done as f64;
             }
             if initial.moving {
                 c.execute_batch("COMMIT")?;
@@ -1029,7 +1121,10 @@ pub fn run(path: &Path, mode: &str) -> Result<()> {
     }
     outcome?;
     c.execute("DELETE FROM interrupted", [])?;
-    if state().errors == 0 {
+    if {
+        let s = state();
+        s.errors == 0 && s.scan_errors == 0 && s.missing == 0
+    } {
         let stamp = inc::now();
         c.execute("UPDATE cycle SET synced=?", [&stamp])?;
         state().synced = stamp;
