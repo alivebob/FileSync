@@ -171,7 +171,7 @@ fn walk(root: &Path) -> impl Iterator<Item = Result<PathBuf>> {
 pub fn count(root: &Path, controlled: bool) -> Result<u64> {
     ensure!(root.is_dir() && !reparse(root)?, "일반 폴더를 선택하세요");
     let mut n = 0;
-    inc::visit(root, controlled, &mut |_, _| {
+    inc::visit(root, controlled, false, &mut |_, _| {
         n += 1;
         Ok(())
     })?;
@@ -180,7 +180,7 @@ pub fn count(root: &Path, controlled: bool) -> Result<u64> {
 pub fn inspect_counts(root: &Path) -> Result<[u64; 6]> {
     ensure!(root.is_dir() && !reparse(root)?, "일반 폴더를 선택하세요");
     let mut bins = [0; 6];
-    inc::visit(root, false, &mut |p, _| {
+    inc::visit(root, false, true, &mut |p, _| {
         bins[super::filter::kind(p).trailing_zeros() as usize] += 1;
         Ok(())
     })?;
@@ -206,7 +206,7 @@ impl Source for LocalSource {
         super::capture::captured(&self.0.join(key))
     }
     fn scan(&self, visit: &mut dyn FnMut(String, u64, u64) -> Result<()>) -> Result<()> {
-        inc::visit(&self.0, true, &mut |p, m| {
+        inc::visit(&self.0, true, true, &mut |p, m| {
             if super::filter::kind(p) & self.1 != 0 {
                 visit(
                     p.strip_prefix(&self.0)?
@@ -841,6 +841,12 @@ fn copy_group(
 pub fn run(path: &Path, mode: &str) -> Result<()> {
     let mut c = db(path)?;
     let initial = state().clone();
+    if !matches!(mode, "verify" | "deep") {
+        ensure!(
+            !crate::filter::excluded_source(&initial.src),
+            ".thumbnails 폴더는 백업에서 제외됩니다. 다른 소스를 선택하세요."
+        );
+    }
     // A local archive remains verifiable after its source phone is disconnected.
     if matches!(mode, "verify" | "deep") && mtp::is(&initial.src) && !mtp::is(&initial.dst) {
         let b = Path::new(&initial.dst);
@@ -1412,3 +1418,48 @@ fn different_volume_move() -> Result<()> {
 }
 #[cfg(test)]
 mod bench;
+
+#[test]
+fn exclude_thumbnails_on_scan_update_and_resume() -> Result<()> {
+    let _guard = crate::TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("src");
+    let dst = temp.path().join("dst");
+    let path = temp.path().join("job.sqlite");
+    fs::create_dir(&dst)?;
+    for dir in [
+        ".thumbnails",
+        "DCIM/.THUMBNAILS/nested",
+        "DCIM/.thumbnails-old",
+    ] {
+        fs::create_dir_all(src.join(dir))?;
+        fs::write(src.join(dir).join("image.jpg"), "sample")?;
+    }
+    assert_eq!(inspect_counts(&src)?[0], 1);
+    assert_eq!(count(&src, false)?, 3);
+    *state() = View {
+        src: src.display().to_string(),
+        dst: dst.display().to_string(),
+        kinds: 63,
+        moving: true,
+        ..Default::default()
+    };
+    run(&path, "start")?;
+    assert_eq!(count(&dst, false)?, 1);
+    assert_eq!(count(&src, false)?, 2);
+    {
+        let c = db(&path)?;
+        c.execute_batch(r"INSERT INTO files(path,status,batch) SELECT '.thumbnails\image.jpg',0,batch FROM cycle;
+        INSERT INTO files(path,status,batch) SELECT 'DCIM\.THUMBNAILS\nested\image.jpg',3,batch FROM cycle;
+        PRAGMA user_version=0;")?;
+    }
+    let saved = restore(&db(&path)?)?;
+    assert_eq!((saved.total, saved.errors), (1, 0));
+    *state() = saved;
+    run(&path, "resume")?;
+    run(&path, "update")?;
+    assert_eq!(state().total, 0);
+    assert_eq!(count(&src, false)?, 2);
+    assert_eq!(count(&dst, false)?, 1);
+    Ok(())
+}

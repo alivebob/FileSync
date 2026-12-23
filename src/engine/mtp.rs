@@ -116,11 +116,11 @@ pub fn browse(path: &str) -> Result<Vec<(String, String, Option<phone::Profile>)
     result.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(result)
 }
-pub fn inspect(path: &str) -> Result<[u64; 6]> {
+pub fn inspect(path: &str, source: bool) -> Result<[u64; 6]> {
     let _com = Com::init(false)?;
     let r = Remote::open(path, false, false)?;
     let mut bins = [0; 6];
-    r.walk(false, &mut |key, _| {
+    r.walk(false, source, &mut |key, _| {
         bins[crate::filter::kind(Path::new(key)).trailing_zeros() as usize] += 1;
         Ok(())
     })?;
@@ -346,7 +346,12 @@ impl Remote {
             capture: Default::default(),
         })
     }
-    fn walk(&self, control: bool, f: &mut dyn FnMut(&str, &Entry) -> Result<()>) -> Result<()> {
+    fn walk(
+        &self,
+        control: bool,
+        source: bool,
+        f: &mut dyn FnMut(&str, &Entry) -> Result<()>,
+    ) -> Result<()> {
         self.recovery.problems.borrow_mut().clear();
         let mut todo = vec![(String::new(), self.root_id())];
         let mut visited = std::collections::HashSet::new();
@@ -375,6 +380,9 @@ impl Remote {
             for e in supported(entries) {
                 if control {
                     check()?;
+                }
+                if source && e.folder && crate::filter::excluded_dir(&e.name) {
+                    continue;
                 }
                 let key = format!("{}{}", prefix, e.name);
                 if e.folder {
@@ -506,7 +514,7 @@ impl Source for Phone<'_> {
     fn scan(&self, f: &mut dyn FnMut(String, u64, u64) -> Result<()>) -> Result<()> {
         self.0.recovery.missing.borrow_mut().clear();
         self.0.scanned.borrow_mut().clear();
-        self.0.walk(true, &mut |key, e| {
+        self.0.walk(true, true, &mut |key, e| {
             if crate::filter::kind(Path::new(key)) & self.1 != 0 {
                 f(key.into(), e.size, e.stamp)?;
                 // Session-local only: WPD object IDs are invalid after a reconnect.
@@ -685,7 +693,7 @@ impl Route {
     pub fn count(&self) -> Result<u64> {
         if let Some(dst) = &self.dst {
             let mut n = 0;
-            dst.walk(true, &mut |_, _| {
+            dst.walk(true, false, &mut |_, _| {
                 n += 1;
                 Ok(())
             })?;
@@ -963,12 +971,14 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("phone");
         fs::create_dir_all(root.join("DCIM"))?;
+        fs::create_dir_all(root.join("DCIM/.Thumbnails/nested"))?;
+        fs::write(root.join("DCIM/.Thumbnails/nested/skip.jpg"), "preview")?;
         fs::write(root.join("DCIM/photo.jpg"), "image")?;
         fs::write(root.join("video.mov"), "movie")?;
         let mut remote = simulated(&root);
         remote.device = Box::new(Mixed(Sim(root)));
         let mut count = 0;
-        remote.walk(false, &mut |_, _| {
+        remote.walk(false, true, &mut |_, _| {
             count += 1;
             Ok(())
         })?;

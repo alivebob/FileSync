@@ -1,5 +1,17 @@
 use std::path::Path;
 
+pub fn excluded_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".thumbnails")
+}
+pub fn excluded_source(path: &str) -> bool {
+    if let Some(phone) = path.strip_prefix("mtp://") {
+        // Skip device identifier and friendly name.
+        phone.split('/').skip(2).any(excluded_dir)
+    } else {
+        path.split(['\\', '/']).any(excluded_dir)
+    }
+}
+
 pub const ALL: u8 = 63;
 pub const MEDIA: u8 = 3;
 

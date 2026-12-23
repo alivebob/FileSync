@@ -11,6 +11,26 @@ pub(super) fn schema(c: &Connection) -> Result<()> {
         c.execute_batch("BEGIN IMMEDIATE;ALTER TABLE files ADD COLUMN batch INTEGER NOT NULL DEFAULT 0;ALTER TABLE files ADD COLUMN modified INTEGER;COMMIT;")?;
     }
     c.execute_batch("CREATE INDEX IF NOT EXISTS batch_status ON files(batch,status,id);")?;
+    // Retire pre-filter pending and failed entries, retaining completed backup history.
+    if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0 {
+        let tx = c.unchecked_transaction()?;
+        let root: String = tx.query_row(
+            "SELECT coalesce((SELECT src FROM job LIMIT 1),'')",
+            [],
+            |r| r.get(0),
+        )?;
+        let excluded = crate::filter::excluded_source(&root);
+        let retired=tx.execute("UPDATE files SET status=5,batch=-1,error=NULL WHERE status IN (0,3) AND (? OR instr('/'||lower(replace(path,char(92),'/')), '/.thumbnails/')>0)",[excluded])?;
+        if retired > 0 {
+            tx.execute(
+                "UPDATE cycle SET seen=max(0,seen-?1),carry=max(0,carry-?1)",
+                [retired],
+            )?;
+        }
+        tx.execute("DELETE FROM scan_errors WHERE instr('/'||lower(replace(path,char(92),'/'))||'/', '/.thumbnails/')>0",[])?;
+        tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 pub(super) fn summary(c: &Connection, s: &mut View) -> Result<()> {
@@ -63,6 +83,7 @@ pub(super) fn now() -> String {
 pub(super) fn visit(
     root: &Path,
     controlled: bool,
+    source: bool,
     f: &mut dyn FnMut(&Path, &fs::Metadata) -> Result<()>,
 ) -> Result<()> {
     for entry in fs::read_dir(root).with_context(|| root.display().to_string())? {
@@ -76,7 +97,14 @@ pub(super) fn visit(
         }
         let p = e.path();
         if m.is_dir() {
-            visit(&p, controlled, f)?
+            if source
+                && e.file_name()
+                    .to_str()
+                    .is_some_and(crate::filter::excluded_dir)
+            {
+                continue;
+            }
+            visit(&p, controlled, source, f)?
         } else if m.is_file() {
             f(&p, &m)?
         }

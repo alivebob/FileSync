@@ -44,10 +44,17 @@ async fn browse_mtp(
         .map_err(msg)?
 }
 #[tauri::command]
-async fn inspect(folder: String) -> Result<[u64; 6], String> {
+async fn inspect(folder: String, source: bool) -> Result<[u64; 6], String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if source && filter::excluded_source(&folder) {
+            return Err(".thumbnails 폴더는 백업에서 제외됩니다. 다른 소스를 선택하세요.".into());
+        }
         if mtp::is(&folder) {
-            mtp::inspect(&folder).map_err(msg)
+            mtp::inspect(&folder, source).map_err(msg)
+        } else if !source {
+            count(Path::new(&folder), false)
+                .map(|n| [n, 0, 0, 0, 0, 0])
+                .map_err(msg)
         } else {
             inspect_counts(Path::new(&folder)).map_err(msg)
         }

@@ -22,7 +22,7 @@ function DeviceFolders({folder,target,initial,onClose,onSelect}:{folder:string,t
  useEffect(()=>{
  let stale=false
  set(null);warn('')
- call('browse_mtp',{folder:path}).then((v:PhoneItem[])=>{if(!stale)set(v)}).catch((e:any)=>{if(!stale)warn(String(e))})
+ call('browse_mtp',{folder:path}).then((v:PhoneItem[])=>{if(!stale)set(target?v:v.filter(([name,,profile])=>profile||name.toLowerCase()!=='.thumbnails'))}).catch((e:any)=>{if(!stale)warn(String(e))})
  return()=>{stale=true}
  },[path,retry])
  return <div className="overlay"><section className="p-6 w-full max-w-lg" role="dialog" aria-label="휴대폰 폴더 선택">
@@ -109,7 +109,7 @@ function Job({id,s,set,initial,title}:any){
  if(!config||!d.src)return
  let stale=false
  cache(null)
- call('inspect',{folder:d.src}).then((b:number[])=>{
+ call('inspect',{folder:d.src,source:true}).then((b:number[])=>{
  if(stale||!latest.current)return
  cache(b)
  save({...latest.current,total:selectedCount(b,latest.current.kinds??3)})
@@ -139,7 +139,7 @@ function Job({id,s,set,initial,title}:any){
  cache(null);save({...latest.current??d,src:p,total:null});return
  }
  await save({...latest.current??d,dst:p,target:null})
- try{const b=await call('inspect',{folder:p});if(latest.current?.dst===p)save({...latest.current,target:selectedCount(b,63)})}
+ try{const b=await call('inspect',{folder:p,source:false});if(latest.current?.dst===p)save({...latest.current,target:selectedCount(b,63)})}
  catch(e){warn(String(e));if(latest.current?.dst===p)save({...latest.current,dst:'',target:0})}
  }
  async function act(mode:string,approved=false){
