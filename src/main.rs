@@ -90,7 +90,7 @@ fn action(
             s.paused = false;
             return Ok(());
         }
-        "update" | "verify" | "deep" if !s.active && !s.phase.is_empty() => {}
+        "sync" | "verify" | "deep" if !s.active && !s.phase.is_empty() => {}
         "start" | "resume" | "retry" if !s.active => {}
         _ => return Err("현재 상태에서 실행할 수 없습니다".into()),
     }
@@ -115,7 +115,11 @@ fn action(
     s.phase = if mode == "verify" || mode == "deep" {
         "백업 검증 중"
     } else {
-        "탐색 중"
+        if matches!(mode.as_str(), "start" | "sync") {
+            "소스 업데이트 중"
+        } else {
+            "작업 준비 중"
+        }
     }
     .into();
     s.bytes = 0;

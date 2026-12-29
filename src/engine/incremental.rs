@@ -133,7 +133,7 @@ pub(super) fn refresh(
         s.missing = 0;
         s.scan_errors = 0;
         s.updated.clear();
-        s.phase = "소스 탐색 중".into();
+        s.phase = "소스 업데이트 중".into();
     }
     {
         let has_issues = tx.query_row("SELECT EXISTS(SELECT 1 FROM issues)", [], |r| {
@@ -247,16 +247,13 @@ pub(super) fn refresh(
     })?;
     let carry = total - added - changed;
     let updated = if first { String::new() } else { now() };
-    let synced = if total == 0 && problems.is_empty() {
-        now()
-    } else {
-        initial.synced.clone()
-    };
+    let synced = initial.synced.clone();
     tx.execute(
         "INSERT OR REPLACE INTO cycle VALUES(1,?,?,?,?,?,?,?)",
         params![batch, seen, added, changed, carry, updated, synced],
     )?;
     tx.execute("UPDATE job SET ready=1", [])?;
+    tx.execute("UPDATE OR REPLACE interrupted SET slot=1 WHERE slot=2", [])?;
     tx.execute(
         "DELETE FROM issues WHERE id IN (SELECT id FROM files WHERE batch=?)",
         [batch],

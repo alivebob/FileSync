@@ -667,7 +667,11 @@ impl Route {
             ensure!(a != b, "동일 휴대폰 장치 내부 복사는 지원하지 않습니다");
         }
         let (src, a, x) = endpoint(&v.src, path, false)?;
-        let (dst, b, y) = endpoint(&v.dst, path, matches!(mode, "start" | "resume" | "retry"))?;
+        let (dst, b, y) = endpoint(
+            &v.dst,
+            path,
+            matches!(mode, "start" | "sync" | "resume" | "retry"),
+        )?;
         Ok(Self {
             src,
             dst,

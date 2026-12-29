@@ -151,6 +151,13 @@ pub fn restore(c: &Connection) -> Result<View> {
         .into();
     }
     inc::summary(c, &mut s)?;
+    if !s.phase.is_empty()
+        && c.query_row("SELECT EXISTS(SELECT 1 FROM interrupted)", [], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        s.phase = "중지됨".into();
+    }
     Ok(s)
 }
 fn reparse(p: &Path) -> Result<bool> {
@@ -914,7 +921,7 @@ fn run_connected(
     );
     if mode == "start" {
         let t = c.transaction()?;
-        t.execute_batch("DELETE FROM versions;DELETE FROM scan_errors;DELETE FROM cycle;DELETE FROM checks;DELETE FROM issues;DELETE FROM pending_renames;DELETE FROM pending_moves;DELETE FROM draft;DELETE FROM files;DELETE FROM job;CREATE TABLE IF NOT EXISTS roots(ids);DELETE FROM roots;")?;
+        t.execute_batch("DELETE FROM interrupted;DELETE FROM versions;DELETE FROM scan_errors;DELETE FROM cycle;DELETE FROM checks;DELETE FROM issues;DELETE FROM pending_renames;DELETE FROM pending_moves;DELETE FROM draft;DELETE FROM files;DELETE FROM job;CREATE TABLE IF NOT EXISTS roots(ids);DELETE FROM roots;")?;
         t.execute("INSERT INTO roots VALUES(?)", [&ids])?;
         t.execute(
             "INSERT INTO job(src,dst,created,ready,target,kinds,moving) VALUES(?,?,?,0,0,?,?)",
@@ -935,7 +942,16 @@ fn run_connected(
     if matches!(mode, "verify" | "deep") {
         return inc::verify(&mut c, &a, &b, mode == "deep", route.as_ref());
     }
-    if !ready || mode == "update" {
+    // Slot 2 resumes a cancelled incremental scan. Slot 1 covers transfer and target counting.
+    if mode == "sync" {
+        c.execute("INSERT OR IGNORE INTO interrupted VALUES(2)", [])?;
+    }
+    let rescan = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interrupted WHERE slot=2)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !ready || mode == "update" || rescan {
         let remote_source = route.as_ref().map(|r| r.source(&initial));
         inc::refresh(
             &mut c,
@@ -947,19 +963,7 @@ fn run_connected(
     if mode == "update" {
         return Ok(());
     }
-    let n = if mode == "start"
-        || !ready
-        || c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_renames UNION ALL SELECT 1 FROM pending_moves UNION ALL SELECT 1 FROM interrupted)",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-        let n = if let Some(r)=&route{r.count()}else{count(&b,true)}.with_context(||format!("[타겟 집계] {}",mtp::recovery::display(&initial.dst)))?;
-        c.execute("UPDATE job SET target=?", [n])?;
-        n
-    } else {
-        initial.target
-    };
+    let n = initial.target;
     if initial.moving {
         c.execute_batch("PRAGMA synchronous=FULL;")?;
     }
@@ -1146,15 +1150,34 @@ fn run_connected(
         }
     }
     outcome?;
-    c.execute("DELETE FROM interrupted", [])?;
+    {
+        let mut s = state();
+        s.phase = "타겟 업데이트 중".into();
+        s.file.clear();
+        s.rate = 0.;
+        s.eta = 0.;
+    }
+    check()?;
+    let target = if let Some(r) = &route {
+        r.count()
+    } else {
+        count(&b, true)
+    }
+    .with_context(|| format!("[타겟 업데이트] {}", mtp::recovery::display(&initial.dst)))?;
+    check()?;
+    let tx = c.transaction()?;
+    tx.execute("UPDATE job SET target=?", [target])?;
+    tx.execute("DELETE FROM interrupted", [])?;
+    state().target = target;
     if {
         let s = state();
         s.errors == 0 && s.scan_errors == 0 && s.missing == 0
     } {
         let stamp = inc::now();
-        c.execute("UPDATE cycle SET synced=?", [&stamp])?;
+        tx.execute("UPDATE cycle SET synced=?", [&stamp])?;
         state().synced = stamp;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1528,5 +1551,39 @@ fn size_boundary_and_legacy_queue() -> Result<()> {
     assert_eq!(state().total, 0);
     assert_eq!(count(&src, false)?, 3);
     assert_eq!(count(&dst, false)?, 1);
+    Ok(())
+}
+
+#[test]
+fn sync_incremental_and_recount() -> Result<()> {
+    let _guard = crate::TEST_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir()?;
+    let a = tmp.path().join("src");
+    let b = tmp.path().join("dst");
+    let path = tmp.path().join("job.db");
+    fs::create_dir(&a)?;
+    fs::create_dir(&b)?;
+    *state() = View {
+        src: a.display().to_string(),
+        dst: b.display().to_string(),
+        kinds: 63,
+        ..Default::default()
+    };
+    for (mode, n) in [("start", 1), ("sync", 2), ("sync", 3)] {
+        if n < 3 {
+            fs::write(a.join(format!("{n}.jpg")), vec![n as u8; 16384])?;
+        }
+        fs::write(b.join(format!("external{n}")), "test")?;
+        run(&path, mode)?;
+        let view = restore(&db(&path)?)?;
+        assert_eq!(view.target, n + n.min(2));
+        assert_eq!(view.copied, if n < 3 { 1 } else { 0 });
+        assert_eq!(view.phase, "완료");
+        *state() = view;
+    }
+    db(&path)?.execute("INSERT INTO interrupted VALUES(1)", [])?;
+    assert_eq!(restore(&db(&path)?)?.phase, "중지됨");
+    run(&path, "resume")?;
+    assert_eq!(restore(&db(&path)?)?.target, 5);
     Ok(())
 }
